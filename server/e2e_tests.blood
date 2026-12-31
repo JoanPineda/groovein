@@ -22,6 +22,18 @@ test "Neovim sin ventana se conecta, recibe las marcas y ve cómo se limpian" {
     }
 }
 
+test "check imprime dónde está el error y sale con 1" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        std.sys.write_text("build/tmp/prueba.jenkinsfile", "pipeline {\n  agent any\n")?
+        let command: str = "build/groovein check build/tmp/prueba.jenkinsfile; echo salida=$$?"
+        let output = std.sys.Process.run(std.sys.shell_command(command))?
+        assert output.stdout.contains("build/tmp/prueba.jenkinsfile:1:")
+        assert output.stdout.contains("'{' sin cerrar")
+        assert output.stdout.contains("salida=1")
+    }
+}
+
 test "el binario atiende una sesión completa" {
     provide { std.sys.Host } {
         let output = talk([

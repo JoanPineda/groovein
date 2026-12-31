@@ -20,10 +20,12 @@ de `grammar.js`; no se editan a mano.
 
 ## Regenerar el analizador
 
-Tras tocar `grammar.js`, desde `server/vendor/tree-sitter-groovy/`, con las herramientas de
-`tools/` instaladas (`bun install` allí):
+Tras tocar `grammar.js`, desde `server/` (necesita [Bun](https://bun.sh)):
 
 ```bash
-../../../tools/node_modules/.bin/tree-sitter generate --js-runtime native
-cd ../.. && bun tests/grammar/run.mjs -v
+(cd ../tools && bun install)
+bun run --cwd=../tools tree-sitter generate --js-runtime native \
+  --output ../server/vendor/tree-sitter-groovy/src \
+  ../server/vendor/tree-sitter-groovy/grammar.js
+bun tests/grammar/run.mjs -v
 ```

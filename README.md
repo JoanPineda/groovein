@@ -1,126 +1,254 @@
 # groovein
 
-Servidor de lenguaje (LSP) de Groovy para Jenkins, escrito en [Blood](https://github.com/anomalyco/blood).
-Un solo binario que habla por la entrada y la salida estándar. No usa Java ni se conecta a Jenkins.
+Servidor de lenguaje (LSP) de Groovy para **Jenkins**: autocompletado, navegación, referencias y
+renombrado en pipelines y librerías compartidas.
 
-Lo entiende todo a partir de los archivos: `vars/`, `src/`, `Jenkinsfile` declarativo y pipeline con
-script.
+En una librería compartida, cada `vars/nombre.groovy` se usa desde los pipelines como `nombre()` o
+`nombre.funcion()`, una convención que los editores no suelen entender. groovein la resuelve leyendo
+solo los archivos: no necesita Java ni se conecta a Jenkins.
 
-## Qué hace
+> **Estado:** versión 0.1.0. Está escrito en [Blood](https://github.com/anomalyco/blood), un lenguaje
+> en fase pre-alpha, y se ha probado en Ubuntu 24.04 x86_64 con Neovim 0.9.5.
+
+**Contenido:** [Características](#características) · [Requisitos](#requisitos) ·
+[Instalación](#instalación) · [Editor](#configurar-el-editor) · [Renombrar](#renombrar) ·
+[Límites](#límites) · [Desarrollo](#desarrollo) · [Licencia](#licencia)
+
+## Características
 
 | Función | Qué cubre |
 | --- | --- |
-| Errores | Cadenas y comentarios sin cerrar; `( [ {` sin cerrar o de más |
-| Completar | `nombre.` de `vars/`, `nombre()` si tiene `call()`, claves de `call(Map args)` y de bloques `x { clave = ... }` |
-| Pasos | `sh`, `echo`, `stage`, `node`, `dir`, `withEnv`, `withCredentials`, `timeout`, `retry`, `readJSON`, `podTemplate`; secciones declarativas; `env.`, `params.`, `currentBuild.` |
-| Definición, ayuda y firma | `vars/` y las clases de `src/`; `vars/nombre.txt` se muestra como ayuda |
+| Diagnósticos | Cadenas y comentarios sin cerrar; `( [ {` sin cerrar o sobrantes |
+| Autocompletado | Funciones de `vars/`, claves de `call(Map args)` y de bloques `nombre { clave = ... }`, pasos de Jenkins |
+| Definición, ayuda y firma | `vars/` y clases de `src/`; `vars/nombre.txt` se muestra como ayuda |
 | Referencias | Solo los usos que llevan a la misma declaración |
-| Renombrar | Funciones, archivos de `vars/`, clases con su archivo e `import`, campos, métodos, variables locales y parámetros |
+| Renombrar | Funciones, archivos de `vars/`, clases (con su archivo e `import`), campos, métodos, variables locales y parámetros |
 
-## Instalar
+Funciona con `Jenkinsfile` declarativo, pipelines con script y librerías compartidas (`vars/` y
+`src/`). Conoce los pasos `sh`, `echo`, `stage`, `node`, `dir`, `withEnv`, `withCredentials`,
+`timeout`, `retry`, `readJSON`, `podTemplate`, `container` y `script`, las secciones declarativas y
+`env.`, `params.` y `currentBuild.`.
 
-Hace falta Linux, Clang 16 o más nuevo y Blood 0.0.28. En Ubuntu, `bash instalar.sh` instala lo
-que falte (con `apt-get` y el instalador de Blood), compila y corre las pruebas. A mano:
+## Requisitos
+
+| Requisito | Versión | Nota |
+| --- | --- | --- |
+| Linux | x86_64 | Blood también admite arm64 y macOS, pero groovein no se ha probado ahí |
+| Clang | 16 o superior | En Ubuntu 24.04 basta el paquete `clang` |
+| Blood | 0.0.28 | Se instala en el paso 2 |
+| `git` y `curl` | | Para descargar |
+
+## Instalación
+
+Ejecuta los pasos en orden y en la misma terminal. Sirven igual para una persona que para un agente:
+cada uno indica cómo comprobarlo y ninguno hace preguntas (salvo la contraseña de `sudo`).
+
+### 1. Dependencias (Ubuntu o Debian)
 
 ```bash
-cd server
-mkdir -p build
-blood build -o build/groovein
-mkdir -p ~/.local/bin                              # o cualquier otra carpeta de tu PATH
-install -m755 build/groovein ~/.local/bin/
+sudo apt-get update
+sudo apt-get install -y git curl clang
+clang --version        # debe ser 16 o superior
 ```
 
-Blood se instala con `tools/install/install.sh --version 0.0.28` de su repositorio; para que
-`instalar.sh` lo encuentre, indica su ruta en `BLOOD_INSTALADOR`.
+### 2. Blood
 
-El binario se compiló y probó en Ubuntu 24.04 x86_64. En otra máquina, compílalo allí o cópialo
-si su biblioteca de C es igual de nueva.
+```bash
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version        # debe empezar con: blood 0.0.28
+```
 
-### Neovim
+Para que `blood` siga disponible en otras terminales, añade la línea `export` a tu `~/.bashrc`.
+Si ya usas Blood, omite este paso: el proyecto fija la versión 0.0.28 y Blood la descarga al compilar.
+
+### 3. Descargar y compilar
+
+```bash
+git clone https://github.com/JoanPineda/groovein.git
+cd groovein/server
+mkdir -p build
+blood build -o build/groovein
+```
+
+Termina con `ok: built groovein.main -> build/groovein`. El código de tree-sitter y la gramática de
+Groovy vienen incluidos en el repositorio.
+
+### 4. Instalar el binario
+
+```bash
+mkdir -p ~/.local/bin
+install -m755 build/groovein ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+cd ..
+```
+
+### 5. Comprobar
+
+```bash
+printf 'pipeline {\n  agent any\n' > /tmp/prueba.jenkinsfile
+groovein check /tmp/prueba.jenkinsfile
+echo "salida: $?"
+```
+
+Debe mostrar una línea que termina en `'{' sin cerrar` y después `salida: 1`.
+
+> Sin argumentos, `groovein` es el servidor LSP y se queda esperando mensajes por la entrada
+> estándar. Para comprobar la instalación usa `groovein check`.
+
+### Actualizar y desinstalar
+
+```bash
+# Actualizar, desde la carpeta del repositorio
+git pull
+cd server && blood build -o build/groovein && install -m755 build/groovein ~/.local/bin/
+
+# Desinstalar
+rm ~/.local/bin/groovein ~/.config/nvim/plugin/groovein.lua
+```
+
+## Configurar el editor
+
+### Neovim 0.9 o superior
+
+Desde la carpeta del repositorio:
 
 ```bash
 mkdir -p ~/.config/nvim/plugin
 cp editors/nvim/groovein.lua ~/.config/nvim/plugin/
 ```
 
-Reconoce `Jenkinsfile`, `Jenkinsfile.*`, `*.jenkinsfile` y `*.groovy`, y toma como raíz la carpeta
-que contiene `vars/`. Los atajos son los de LSP que ya tengas configurados
-(`vim.lsp.buf.definition`, `references`, `rename`, `hover`; completar con `<C-x><C-o>` o tu plugin).
+Para probarlo, abre el ejemplo incluido: `nvim server/tests/acme/Jenkinsfile`.
 
-Si editas pipelines de un repositorio que no trae la librería:
+Se activa en `Jenkinsfile`, `Jenkinsfile.*`, `*.jenkinsfile` y `*.groovy`, y toma como raíz la
+carpeta que contiene `vars/`.
+
+| Acción | Cómo |
+| --- | --- |
+| Completar | `<C-x><C-o>` en modo inserción, o tu plugin de autocompletado |
+| Ir a la definición | `:lua vim.lsp.buf.definition()` |
+| Buscar referencias | `:lua vim.lsp.buf.references()` |
+| Ver la ayuda | `:lua vim.lsp.buf.hover()` |
+| Renombrar | `:lua vim.lsp.buf.rename()` |
+
+Opciones, en tu `init.lua`:
 
 ```lua
-vim.g.groovein_libraries = { '~/ruta/a/mi-libreria' }  -- la carpeta que contiene vars/
+-- Si el binario no está en tu PATH
+vim.g.groovein_cmd = { '/ruta/a/groovein' }
+-- Librerías que están fuera del repositorio que editas (la carpeta que contiene vars/)
+vim.g.groovein_libraries = { '~/ruta/a/mi-libreria' }
 ```
 
 ### Otros editores
 
-Cualquier cliente LSP: el comando es `groovein`, sin argumentos. Las librerías se buscan en las
-carpetas abiertas, en las que están por encima del archivo abierto y en
-`initializationOptions.libraryPaths`. Solo se probó con Neovim 0.9.5.
+Sirve cualquier cliente LSP, aunque solo se ha probado con Neovim:
+
+| Ajuste | Valor |
+| --- | --- |
+| Comando | `groovein` (entrada y salida estándar; acepta `--stdio`) |
+| Archivos | Groovy y `Jenkinsfile` |
+| Raíz del proyecto | La carpeta que contiene `vars/` |
+| `initializationOptions` (opcional) | `{"libraryPaths": ["/ruta/a/mi-libreria"]}` |
 
 ### Desde la terminal
 
 ```bash
-groovein check Jenkinsfile vars/*.groovy    # archivo:línea:columna: mensaje; sale con 1 si hay alguno
+groovein check Jenkinsfile vars/*.groovy
 ```
+
+Imprime `archivo:línea:columna: mensaje` por cada problema de sintaxis y termina con 1 si encontró
+alguno.
 
 ## Renombrar
 
-- Cambia la librería y los pipelines **de las carpetas que conoce**. Los de otros repositorios no.
-- En Neovim los demás archivos quedan modificados sin guardar: revisa y usa `:wa`.
-- Para renombrar un `vars/` entero, pon el cursor en cualquier uso o en su `def call`.
+- Cambia la librería y los pipelines **de las carpetas que conoce**, no los de otros repositorios.
+- En Neovim, los demás archivos quedan modificados sin guardar: revísalos y usa `:wa`.
+- Para renombrar un `vars/` completo, pon el cursor en cualquiera de sus usos o en su `def call`.
 - Los pasos de Jenkins no se renombran.
 
-**Ante la duda se niega y dice dónde está la duda.** Prefiere no cambiar nada a dejar código roto:
+**Ante la duda, no cambia nada** y explica por qué. Ocurre, por ejemplo, si:
 
-- Hay un `.nombre` y no sabe qué es lo de antes (`x.bump()` sin el tipo de `x`).
-- El nombre nuevo ya es una variable, una función o un paso que se usa ahí.
-- Un miembro se hereda, lleva `@Override`, Groovy lo llama solo (`toString`) o está unido a una
-  propiedad (`getTitle()` y `.title`), o se usa como clave en `new Clase(clave: …)`.
-- Dos librerías abiertas declaran el mismo `vars/` o la misma clase.
-- Un archivo que menciona el nombre tiene errores de sintaxis, no se puede leer o no es UTF-8, o
-  cambió en disco.
-- No puede abrir alguna carpeta o hay demasiados archivos para revisarlos todos.
-- Habría que renombrar un archivo y el editor no sabe hacerlo.
+- hay un `.nombre` sobre algo cuyo tipo no conoce;
+- el nombre nuevo ya es una variable, una función o un paso que se usa ahí;
+- un miembro se hereda, lleva `@Override`, Groovy lo llama por su cuenta (`toString`), está ligado a
+  una propiedad (`getTitle()` y `.title`) o se usa como clave en `new Clase(clave: …)`;
+- dos librerías abiertas declaran el mismo `vars/` o la misma clase;
+- un archivo afectado tiene errores de sintaxis, no se puede leer, no es UTF-8 o cambió en disco;
+- el editor no permite renombrar archivos y la operación lo requiere.
 
-**Si la librería tiene pruebas de JenkinsPipelineUnit** que llaman a los pasos a través de un objeto
-(`stepRule.step.miPaso()`), renombrar ese `vars` se niega: esas líneas quedarían rotas y no puede
-saber que `step` es el script. En la librería de SAP eso pasa con 85 de 192 `vars`; en las otras
-dos librerías probadas se pudieron renombrar todos (21 de 21).
+Un caso habitual: si las pruebas de JenkinsPipelineUnit de tu librería llaman a los pasos a través
+de un objeto (`stepRule.step.miPaso()`), ese `vars` no se renombra, porque esas líneas quedarían
+rotas. En [SAP/jenkins-library](https://github.com/SAP/jenkins-library) ocurre con 85 de 192 `vars`.
 
 ## Límites
 
-- **Errores de sintaxis:** solo lo de la tabla. Una coma que falta o una expresión a medias no se
-  marcan: la gramática de Groovy todavía rechaza código válido (66 de 753 archivos de tres librerías
-  públicas), y marcarlo llenaría de rojo código que sí funciona.
-- **A medio escribir:** el servidor no se cae, pero una cadena `"""` sin cerrar oculta lo que sigue
-  y una llave sin cerrar puede hacer que se pierdan definiciones de ese archivo hasta cerrarla.
-- **Gramática:** todavía no lee `[*: a, b: 1]`, `"${a}"()` ni `synchronized`.
-- Las librerías de `@Library` no se descargan: tienen que estar en disco.
-- Al buscar referencias y renombrar no sigue enlaces simbólicos a carpetas, salvo `vars/` y `src/`.
-- No conoce los pasos de otros plugins (no los marca como error).
-- No revisa tipos ni conoce los métodos propios de Groovy, ni los miembros heredados.
+- Solo marca los errores de sintaxis de la tabla. Una coma que falta o una expresión a medias no se
+  señalan, porque la gramática todavía rechaza algo de código válido.
+- Un archivo a medio escribir no detiene el servidor, pero una cadena `"""` o una llave sin cerrar
+  pueden ocultar definiciones de ese archivo hasta que se cierren.
+- La gramática aún no lee `[*: a, b: 1]`, `"${a}"()` ni `synchronized`.
+- Las librerías de `@Library` no se descargan: deben estar en disco.
+- No revisa tipos, ni conoce los métodos propios de Groovy, los miembros heredados o los pasos de
+  otros plugins (tampoco los marca como error).
 - No resuelve `library('x').com.acme.Foo.new()`, nombres dinámicos ni `@Grab`.
-- Sin Gradle, formato ni coloreado.
+- Al buscar referencias y renombrar solo sigue enlaces simbólicos en `vars/` y `src/`.
+- No cubre Gradle, formato ni coloreado.
 
 ## Desarrollo
 
-Todo desde `server/`:
+| Ruta | Contenido |
+| --- | --- |
+| `server/` | Código del servidor en Blood; `c/` es el puente con tree-sitter |
+| `server/tests/acme/` | Librería de ejemplo inventada; `ESPERADO.md` describe las respuestas |
+| `server/tests/grammar/` | Pruebas de la gramática |
+| `server/vendor/` | tree-sitter y la gramática de Groovy, con cambios propios ([VENDOR.md](server/vendor/VENDOR.md)) |
+| `editors/nvim/` | Configuración de Neovim y su prueba |
+| `tools/` | Herramientas de la gramática (Bun) |
+
+### Pruebas del servidor
+
+Desde `server/`. Compila antes, porque algunas pruebas ejecutan el binario:
 
 ```bash
-blood build -o build/groovein   # las pruebas del binario y de Neovim usan este archivo
+mkdir -p build
+blood build -o build/groovein
 blood test
-bun tests/grammar/run.mjs -v     # pruebas de la gramática (usa ../tools)
 ```
 
-- `tests/acme/` es la librería de ejemplo inventada; `tests/acme/ESPERADO.md` dice qué debe
-  responder el servidor.
-- `GROOVEIN_CORPUS=/carpeta blood test -k "código ajeno" --show-output --timeout='groovein.código ajeno: ninguna pregunta truena=300'`
-  revisa librerías de terceros (solo las lee): que no haya marcas falsas, que ninguna petición
-  truene y cuánto tarda. Con las tres probadas, en promedio de 2 a 6 ms por petición; la peor,
-  menos de 200 ms, en la de 424 archivos.
-- `hazard_tests.blood` junta los casos en los que renombrar podría romper código.
-- `vendor/` trae copias de tree-sitter y de la gramática de Groovy. La gramática lleva cambios
-  propios: origen, versión y cómo regenerarla en `server/vendor/VENDOR.md`.
-- Los mensajes LSP usan un transporte propio y `std.json`.
+Todas deben pasar (`failed=0`). Una abre Neovim: sin `nvim` instalado, esa falla.
+
+### Pruebas de la gramática
+
+Necesitan [Bun](https://bun.sh) y un compilador de C (`cc`). Desde `server/`:
+
+```bash
+(cd ../tools && bun install)
+bun tests/grammar/run.mjs -v
+```
+
+Hoy termina con `4 failure(s)` y código 1. Son casos conocidos: `[*: a]` en mapas (dos pruebas),
+`"${a}"()` y `synchronized`. Cualquier otro fallo es un error.
+
+### Pruebas con librerías reales
+
+Comprueban, sobre código de terceros que solo se lee, que no haya errores falsos ni caídas:
+
+```bash
+mkdir -p /tmp/corpus
+git -C /tmp/corpus clone --depth 1 https://github.com/jenkins-infra/pipeline-library
+git -C /tmp/corpus clone --depth 1 https://github.com/SAP/jenkins-library
+git -C /tmp/corpus clone --depth 1 https://github.com/wcm-io-devops/jenkins-pipeline-library
+
+# desde server/, con el binario ya compilado
+GROOVEIN_CORPUS=/tmp/corpus blood test -k "código ajeno" --show-output \
+  --timeout='groovein.código ajeno: ninguna pregunta truena=300'
+```
+
+En diciembre de 2026, con 753 archivos: ningún error de sintaxis falso, de 2 a 7 ms de promedio por
+petición y menos de 200 ms en la más lenta.
+
+## Licencia
+
+Este proyecto todavía no tiene licencia, así que no concede permiso para reutilizar su código. El
+código de terceros en `server/vendor/` conserva su licencia MIT.
