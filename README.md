@@ -250,5 +250,10 @@ petición y menos de 200 ms en la más lenta.
 
 ## Licencia
 
-Este proyecto todavía no tiene licencia, así que no concede permiso para reutilizar su código. El
-código de terceros en `server/vendor/` conserva su licencia MIT.
+Copyright (C) 2026 Joan Pineda.
+
+groovein es software libre: puedes redistribuirlo y modificarlo bajo los términos de la Licencia
+Pública General de GNU (GPL), versión 3 (`GPL-3.0-only`). El texto completo está en
+[LICENSE](LICENSE). Se distribuye sin ninguna garantía.
+
+El código de terceros en `server/vendor/` conserva su licencia MIT.
