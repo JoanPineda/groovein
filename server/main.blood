@@ -1,0 +1,64 @@
+/// Punto de entrada: el servidor LSP por stdin y stdout, y un modo para revisar archivos desde
+/// la terminal.
+namespace groovein
+
+priv const USAGE: str = "uso: groovein                  servidor LSP por stdin y stdout\n     groovein check ARCHIVO...  revisa la sintaxis de los archivos"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { FrameError, ParseFailed, std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    if args.is_empty() || (args.len() == 1 && args[0] == "--stdio") {
+        let code: u8 = 0
+        provide { Native } {
+            code = serve()?
+        }
+        return code
+    }
+    if args.len() >= 2 && args[0] == "check" {
+        return check_files(args)?
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2u8
+}
+
+/// Atiende mensajes hasta `exit` o hasta que se cierre la entrada.
+pub fn serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, Native } fails { FrameError, ParseFailed, std.sys.IoError } {
+    let reader: FrameReader = FrameReader.new()
+    let server: Server = Server.new()
+    let parser = Parser.new()?
+    defer parser.close()
+    loop {
+        let .Some(body) = reader.read()? else {
+            // Se cerró la entrada sin `exit`.
+            return 1u8
+        }
+        for out in server.handle(parser, body) {
+            std.sys.Stdio.write_out(frame(out))?
+        }
+        if server.exit_code() is .Some(code) {
+            return code
+        }
+    }
+}
+
+/// Imprime `archivo:línea:columna: mensaje` por cada problema. Sale con 1 si hubo alguno.
+priv fn check_files(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for i in 1u64..args.len() {
+        let path: str = args[i]
+        let text: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("$path: no es UTF-8")
+                total += 1
+                continue
+            },
+            _ => ?,
+        }
+        for d in check_text(text) {
+            total += 1
+            std.sys.Stdio.write_out("$path:${d.range.start.line + 1u32}:${d.range.start.character + 1u32}: ${d.message}\n")?
+        }
+    }
+    if total == 0 { 0u8 } else { 1u8 }
+}

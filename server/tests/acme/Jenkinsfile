@@ -1,0 +1,32 @@
+@Library('acme') _
+
+pipeline {
+    agent { label 'linux' }
+
+    parameters {
+        string(name: 'TARGET', defaultValue: 'dev', description: 'Entorno')
+    }
+
+    environment {
+        APP = 'catalogo'
+    }
+
+    stages {
+        stage('Desplegar') {
+            steps {
+                timeout(time: 10, unit: 'MINUTES') {
+                    deployApp name: env.APP, environment: params.TARGET, replicas: 2
+                }
+                script {
+                    log.info "Listo: ${currentBuild.currentResult}"
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            notifyTeam('#alertas')
+        }
+    }
+}

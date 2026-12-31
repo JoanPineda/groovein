@@ -1,0 +1,61 @@
+namespace groovein
+
+struct Report {
+    pub errors: u64,
+    pub functions: Vec<str>,
+}
+
+fn inspect(src: str) -> Report needs { Native } fails { ParseFailed } {
+    let parser = Parser.new()?
+    defer parser.close()
+    let tree = parser.parse(src)?
+    Report { errors: tree.syntax_errors(), functions: tree.top_level_functions(src) }
+}
+
+test "un archivo correcto no tiene errores y conserva sus funciones" {
+    provide { Native } {
+        let report = inspect("def info(String m) {\n    echo m\n}\n\ndef warn(String m) {\n    echo m\n}\n")?
+        assert report.errors == 0
+        assert report.functions == ["info", "warn"]
+    }
+}
+
+test "un archivo vacío no truena" {
+    provide { Native } {
+        let report = inspect("")?
+        assert report.errors == 0
+        assert report.functions.is_empty()
+    }
+}
+
+test "una cadena sin cerrar se marca y no se pierde la función anterior" {
+    provide { Native } {
+        let report = inspect("def info(String m) {\n    echo m\n}\n\ndef warn(String m) {\n    echo \"sin cerrar\n")?
+        assert report.errors > 0
+        assert report.functions.contains("info")
+    }
+}
+
+test "los acentos y los emoji no rompen los nombres" {
+    provide { Native } {
+        let report = inspect("// ¡Hola, José! 🚀\ndef saludar() {\n    echo \"ñandú 🚀\"\n}\n")?
+        assert report.errors == 0
+        assert report.functions == ["saludar"]
+    }
+}
+
+test "cortar el archivo en cualquier punto no truena" {
+    let src = "def a(x = 'é') {\n    sh \"make $${x}\" // 🚀\n}\ndef b() { a() }\n"
+    provide { Native } {
+        let parser = Parser.new()?
+        defer parser.close()
+        for end in 0..=src.len() {
+            if src.is_char_boundary(end) {
+                let part = src[0..end].clone()
+                let tree = parser.parse(part)?
+                let _ = tree.syntax_errors()
+                let _ = tree.top_level_functions(part)
+            }
+        }
+    }
+}

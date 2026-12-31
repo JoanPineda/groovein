@@ -1,0 +1,27 @@
+/// Servidor de lenguaje (LSP) de Groovy para Jenkins.
+///
+/// El paquete compila C propio y de terceros: el runtime de tree-sitter (v0.27.3, amalgamado en
+/// lib.c), la gramática de Groovy (parser.c) y c/groovy_shim.c.
+Package {
+    name: "groovein"
+    version: "0.1.0"
+    src: "."
+    entry: "groovein.main"
+    toolchain: "0.0.28"
+    caps: [.Fs, .Env, .Stdio]
+    // Solo las pruebas lanzan procesos (arrancan el binario) y miden tiempos.
+    test_caps: [.Process, .Clock]
+    ffi: Ffi {
+        symbols: ["groovein_*"]
+        common: Link {
+            c_sources: [
+                "vendor/tree-sitter/lib/src/lib.c",
+                "vendor/tree-sitter-groovy/src/parser.c",
+                "c/groovy_shim.c",
+            ]
+            include_dirs: ["vendor/tree-sitter/lib/include", "vendor/tree-sitter/lib/src"]
+            // Los mismos -std y -D del Makefile de tree-sitter.
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200112L", "-D_DEFAULT_SOURCE"]
+        }
+    }
+}

@@ -1,0 +1,95 @@
+/// Las respuestas de ir a la definición, pasar el cursor y ayuda de firma.
+namespace groovein
+
+@derive(std.Json)
+pub struct Location {
+    pub uri: str,
+    pub range: Range,
+}
+
+@derive(std.Json)
+pub struct MarkupContent {
+    pub kind: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct Hover {
+    pub contents: MarkupContent,
+}
+
+@derive(std.Json)
+pub struct ParameterInformation {
+    pub label: str,
+}
+
+@derive(std.Json)
+pub struct SignatureInformation {
+    pub label: str,
+    @std.Json(omit_empty: true) pub documentation: str,
+    pub parameters: Vec<ParameterInformation>,
+}
+
+@derive(std.Json)
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInformation>,
+    @std.Json(rename: "activeSignature") pub active_signature: u32,
+    @std.Json(rename: "activeParameter") pub active_parameter: u32,
+}
+
+/// Las declaraciones del nombre bajo `offset`.
+pub fn symbols_at(index: Index, here: Here, functions: Vec<Function>, offset: u64) -> Vec<Symbol> {
+    let .Some(k) = word_at(here.source, offset) else { return [] }
+    resolve(index, here, functions, k)
+}
+
+pub fn locations(symbols: Vec<Symbol>) -> Vec<Location> {
+    let found: Vec<Location> = []
+    for symbol in symbols {
+        // Los pasos de Jenkins no están en ningún archivo.
+        if symbol.path.is_empty() { continue }
+        let lines: LineIndex = LineIndex.build(symbol.text)
+        found.push(Location {
+            uri: uri_of(symbol.path),
+            range: lines.range(symbol.text, symbol.name_lo, symbol.name_lo + symbol.name_len),
+        })
+    }
+    found
+}
+
+pub fn hover(symbols: Vec<Symbol>) -> Option<Hover> {
+    if symbols.is_empty() { return .None }
+    let labels: Vec<str> = []
+    let doc: str = ""
+    for symbol in symbols {
+        labels.push(symbol.label.clone())
+        if doc.is_empty() { doc = symbol.doc.clone() }
+    }
+    let code: str = "```groovy\n${std.text.join(labels, "\n")}\n```"
+    let value: str = if doc.is_empty() { code } else { "$code\n\n$doc" }
+    .Some(Hover { contents: MarkupContent { kind: "markdown", value } })
+}
+
+/// La ayuda mientras se escriben los argumentos de una llamada.
+pub fn signature_help(index: Index, here: Here, functions: Vec<Function>, offset: u64) -> Option<SignatureHelp> {
+    let .Some(call) = call_at(here.source, offset) else { return .None }
+    let symbols: Vec<Symbol> = resolve(index, here, functions, call.name)
+    let signatures: Vec<SignatureInformation> = []
+    let active: u64 = 0
+    let chosen: bool = false
+    for symbol in symbols {
+        // Una clase sin constructor declarado no tiene firma que mostrar.
+        if !symbol.label.contains("(") { continue }
+        let parameters: Vec<ParameterInformation> = []
+        for p in symbol.params {
+            parameters.push(ParameterInformation { label: p.clone() })
+        }
+        if !chosen && parameters.len() > call.argument {
+            active = signatures.len()
+            chosen = true
+        }
+        signatures.push(SignatureInformation { label: symbol.label.clone(), documentation: symbol.doc.clone(), parameters })
+    }
+    if signatures.is_empty() { return .None }
+    .Some(SignatureHelp { signatures, active_signature: active.to_u32(), active_parameter: call.argument.to_u32() })
+}

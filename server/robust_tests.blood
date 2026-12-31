@@ -1,0 +1,144 @@
+/// Un archivo a medio escribir no debe tronar: se cortan los de `tests/acme` en muchos puntos y
+/// en cada corte se hacen todas las preguntas.
+namespace groovein
+
+const POSITION_METHODS: str = "completion definition hover signatureHelp references prepareRename rename"
+
+/// Manda todas las preguntas en `where`; cada una tiene que contestarse una vez.
+fn ask_everything(mut server: Server, parser: Parser, uri: str, where: str) needs { std.sys.Fs, Native } {
+    for method in POSITION_METHODS.split(" ") {
+        let replies: Vec<str> = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/$method\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$where,\"newName\":\"otro\"}}")
+        assert replies.len() == 1
+        assert replies[0].contains("\"id\":7")
+    }
+}
+
+/// Si el byte `at` está a la mitad de una letra de varios bytes.
+fn splits_a_letter(text: str, at: u64) -> bool {
+    at < text.len() && text.byte(at) >= 128u8 && text.byte(at) < 192u8
+}
+
+test "ninguna pregunta truena con los archivos cortados en cualquier punto" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        for file in ["Jenkinsfile", "ci/release.jenkinsfile", "vars/deployApp.groovy", "vars/buildImage.groovy", "src/org/acme/ci/Version.groovy"] {
+            let path: str = "$folder/$file"
+            let full: str = std.sys.Fs.read_text(path)?
+            let end: u64 = 0
+            while end <= full.len() {
+                if splits_a_letter(full, end) {
+                    end += 1
+                    continue
+                }
+                let text: str = full[0..end].clone()
+                open_file(mut server, parser, path, text)
+                let where: str = std.json.encode<Position>(LineIndex.build(text).position(text, end))
+                ask_everything(mut server, parser, uri_of(path), where)
+                end += 11
+            }
+        }
+    }
+}
+
+/// Los `.groovy` y Jenkinsfile bajo `root`.
+fn corpus_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let dir: str = try { pending.pop()? } catch { NotFound { .. } => break }
+        for entry in std.sys.Fs.list(dir)? {
+            let path: str = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") { pending.push(path) }
+            } else if path.ends_with(".groovy") || entry.name.starts_with("Jenkinsfile") {
+                found.push(path)
+            }
+        }
+    }
+    found
+}
+
+/// Manda `body`, apunta en `slowest` los milisegundos si es la más lenta y devuelve la respuesta.
+fn timed(mut server: Server, parser: Parser, body: str, mut slowest: u64, mut total: u64) -> str needs { std.sys.Fs, std.sys.Clock, Native } {
+    let start: u64 = std.sys.Clock.now()
+    let replies: Vec<str> = server.handle(parser, body)
+    let took: u64 = (std.sys.Clock.now() - start) / 1_000_000u64
+    if took > slowest { slowest = took }
+    total += took
+    assert replies.len() == 1
+    replies[0].clone()
+}
+
+test "código ajeno: ninguna pregunta truena" {
+    provide { Native, std.sys.Host } {
+        if std.sys.Env.var("GROOVEIN_CORPUS") is .Some(corpus) {
+            let parser = Parser.new()?
+            defer parser.close()
+            for library in std.sys.Fs.list(corpus)? {
+                if !(library.kind is .Dir) { continue }
+                let root: str = std.path.join(corpus, library.name)
+                let server = Server.new()
+                let _ = server.handle(parser, acme_start(root))
+                let asked: u64 = 0
+                let renames: u64 = 0
+                let refused: u64 = 0
+                let index: u64 = 0
+                let files: Vec<str> = corpus_files(root)?
+                // Las librerías grandes se muestrean menos, para caber en el tiempo de una prueba.
+                let big: bool = files.len() > 100u64
+                let stride: u64 = if big { 211u64 } else { 37u64 }
+                let every: u64 = if big { 41u64 } else { 9u64 }
+                let near: u64 = 0
+                let spent: u64 = 0
+                let wide: u64 = 0
+                for path in files {
+                    index += 1
+                    let text: str = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => continue, _ => ? }
+                    open_file(mut server, parser, path, text)
+                    let lines: LineIndex = LineIndex.build(text)
+                    let words: u64 = 0
+                    for tok in lex(text).toks {
+                        if !(tok.kind is .Word) { continue }
+                        words += 1
+                        if words % stride != 1u64 { continue }
+                        let where: str = std.json.encode<Position>(lines.position(text, tok.hi))
+                        for method in ["completion", "definition", "hover", "signatureHelp"] {
+                            let _ = timed(mut server, parser, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/$method\",\"params\":{\"textDocument\":{\"uri\":\"${uri_of(path)}\"},\"position\":$where}}", mut near, mut spent)
+                            asked += 1
+                        }
+                        // Referencias y renombrar recorren toda la librería: solo en algunos archivos.
+                        if words == 1u64 || index % every != 0u64 { continue }
+                        let reply = timed(mut server, parser, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"${uri_of(path)}\"},\"position\":$where,\"newName\":\"nombreNuevoUnico\"}}", mut wide, mut spent)
+                        renames += 1
+                        if reply.contains("\"error\"") { refused += 1 }
+                    }
+                    let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${uri_of(path)}\"}}}")
+                }
+                std.sys.Stdio.eprintln("${library.name}: $index archivos, $asked preguntas, $renames renombrados ($refused negados); la más lenta: ${near} ms al escribir, ${wide} ms al renombrar; promedio ${spent / (asked + renames + 1u64)} ms")
+            }
+        }
+    }
+}
+
+test "posiciones fuera del archivo, a media letra y archivos que no están abiertos" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let path: str = "$folder/otro.jenkinsfile"
+        // El emoji ocupa dos unidades UTF-16: la columna 7 cae a la mitad.
+        open_file(mut server, parser, path, "echo '😀' ; log.info 'é'\r\nnode {\r\n")
+        for where in ["{\"line\":9999,\"character\":9999}", "{\"line\":0,\"character\":7}", "{\"line\":1,\"character\":4000}", "{\"line\":2,\"character\":0}"] {
+            ask_everything(mut server, parser, uri_of(path), where)
+        }
+        ask_everything(mut server, parser, "file:///nada/sin-abrir.groovy", "{\"line\":0,\"character\":0}")
+        open_file(mut server, parser, path, "")
+        ask_everything(mut server, parser, uri_of(path), "{\"line\":0,\"character\":0}")
+    }
+}

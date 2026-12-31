@@ -1,0 +1,138 @@
+/// El árbol sintáctico como arreglo plano de nodos y las consultas sobre él.
+///
+/// Los nodos vienen en preorden (el 0 es la raíz) y se referencian por índice. Ningún índice ni
+/// rango que venga del árbol se usa sin comprobar antes sus límites: una trampa terminaría el
+/// servidor.
+namespace groovein
+
+/// Por qué no se pudo parsear.
+pub struct ParseFailed { pub reason: str }
+
+/// El parser de tree-sitter. Es lineal: se cierra exactamente una vez
+/// (`defer parser.close()`).
+pub linear struct Parser {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+pub fn Parser.new() -> Parser needs { Native } fails { ParseFailed } {
+    let .Some(ptr) = Native.ctx_new() else {
+        fail ParseFailed { reason: "tree-sitter no pudo cargar la gramática de Groovy" }
+    }
+    Parser { ptr }
+}
+
+pub fn Parser.close(move p: Parser) needs { Native } {
+    let Parser { ptr } = move p
+    Native.ctx_free(ptr)
+}
+
+/// Parsea `src` completo. Un archivo con errores de sintaxis también produce un árbol.
+pub fn Parser.parse(p: Parser, src: str) -> Tree needs { Native } fails { ParseFailed } {
+    let rc = Native.parse(p.ptr, src)
+    if rc != 0i32 {
+        fail ParseFailed { reason: "tree-sitter no pudo parsear (código $rc)" }
+    }
+    let count = Native.node_count(p.ptr).to_u64()
+    let empty = Node {
+        kind: 0u32, start_byte: 0u32, end_byte: 0u32, parent: NO_NODE,
+        first_child: NO_NODE, next_sibling: NO_NODE, field: 0u32, flags: 0u32,
+    }
+    let nodes: Vec<Node> = Vec.filled(count, empty)
+    let copied = Native.copy_nodes(p.ptr, mut nodes.view_of_mut()).to_u64()
+    if copied != count {
+        fail ParseFailed { reason: "se copiaron $copied de $count nodos" }
+    }
+    Tree { nodes }
+}
+
+/// El resultado de un parseo. No apunta a memoria de C.
+pub struct Tree { pub nodes: Vec<Node> }
+/// El primer índice después del subárbol de `i`, o la cantidad de nodos si no hay más.
+pub fn Tree.subtree_end(t: Tree, i: u64) -> u64 {
+    let at = i
+    while at < t.nodes.len() {
+        let node = t.nodes[at]
+        if node.next_sibling != NO_NODE { return node.next_sibling.to_u64() }
+        if node.parent == NO_NODE { break }
+        at = node.parent.to_u64()
+    }
+    t.nodes.len()
+}
+
+/// Cuántos errores de sintaxis hay: nodos ERROR o MISSING, sin contar los que están dentro de
+/// otro ERROR.
+pub fn Tree.syntax_errors(t: Tree) -> u64 {
+    let errors: u64 = 0
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        if (t.nodes[i].flags & (FLAG_ERROR | FLAG_MISSING)) != 0u32 {
+            errors += 1
+            i = t.subtree_end(i)
+        } else {
+            i += 1
+        }
+    }
+    // A veces falta un token que no tiene nodo propio y solo quedan marcados sus ancestros.
+    if errors == 0 && t.nodes.len() > 0 && (t.nodes[0].flags & FLAG_HAS_ERROR) != 0u32 {
+        errors = 1
+    }
+    errors
+}
+
+/// El índice del primer hijo de `parent` que ocupa el campo `field`.
+pub fn Tree.child_by_field(t: Tree, parent: u64, field: u32) -> Option<u64> {
+    if parent >= t.nodes.len() { return .None }
+    let next = t.nodes[parent].first_child
+    while next != NO_NODE {
+        let i = next.to_u64()
+        if i >= t.nodes.len() { break }
+        if t.nodes[i].field == field { return .Some(i) }
+        next = t.nodes[i].next_sibling
+    }
+    .None
+}
+
+/// El texto del nodo `i` dentro de `src`, el mismo que se parseó. Vacío si el índice o el rango
+/// no son válidos.
+pub fn Tree.text(t: Tree, src: str, i: u64) -> str {
+    if i >= t.nodes.len() { return "" }
+    let start = t.nodes[i].start_byte.to_u64()
+    let end = t.nodes[i].end_byte.to_u64()
+    if start > end || end > src.len() { return "" }
+    if !src.is_char_boundary(start) || !src.is_char_boundary(end) { return "" }
+    src[start..end].clone()
+}
+
+/// Los nombres de las funciones de nivel superior, en orden de aparición.
+///
+/// También mira dentro de los nodos ERROR, para que un archivo a medio escribir no pierda las
+/// funciones que ya estaban completas.
+pub fn Tree.top_level_functions(t: Tree, src: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for at in t.function_name_nodes() {
+        let name = t.text(src, at)
+        // Un nombre MISSING tiene longitud cero.
+        if name.len() > 0 { names.push(name) }
+    }
+    names
+}
+
+/// Los nodos con el nombre de cada función de nivel superior.
+pub fn Tree.function_name_nodes(t: Tree) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let i: u64 = 1
+    while i < t.nodes.len() {
+        let kind = t.nodes[i].kind
+        if kind == KIND_ERROR {
+            i += 1
+        } else {
+            if kind == KIND_FUNCTION_DEFINITION || kind == KIND_FUNCTION_DECLARATION {
+                if t.child_by_field(i, FIELD_FUNCTION) is .Some(name_at) {
+                    found.push(name_at)
+                }
+            }
+            i = t.subtree_end(i)
+        }
+    }
+    found
+}

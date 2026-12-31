@@ -1,0 +1,148 @@
+==========
+class that extends and implements
+==========
+class Git extends a.b.Base<String> implements Serializable, Comparable<Git> {
+}
+---
+
+(source_file
+  (class_definition
+    name: (identifier)
+    superclass: (type_with_generics
+      (dotted_identifier
+        (identifier)
+        (identifier)
+        (identifier))
+      (generics
+        (identifier)))
+    interfaces: (identifier)
+    interfaces: (type_with_generics
+      (identifier)
+      (generics
+        (identifier)))
+    body: (closure)))
+
+==========
+constructors, with and without parameter types
+==========
+class Git {
+    private final Script script
+    Git(Script script, String url = 'x') {
+        this.script = script
+    }
+    protected Git(steps) throws Exception {}
+}
+---
+
+(source_file
+  (class_definition
+    name: (identifier)
+    body: (closure
+      (declaration
+        (access_modifier)
+        (modifier)
+        type: (identifier)
+        name: (identifier))
+      (constructor_definition
+        function: (identifier)
+        parameters: (parameter_list
+          (parameter
+            type: (identifier)
+            name: (identifier))
+          (parameter
+            type: (identifier)
+            name: (identifier)
+            value: (string
+              (string_content))))
+        body: (closure
+          (assignment
+            (dotted_identifier
+              (identifier))
+            (identifier))))
+      (constructor_definition
+        (access_modifier)
+        function: (identifier)
+        parameters: (parameter_list
+          (parameter
+            name: (identifier)))
+        throws: (identifier)
+        body: (closure)))))
+
+==========
+modifiers in any order and methods without a type
+==========
+def static f() {}
+static public g(x) {}
+private x = 1
+---
+
+(source_file
+  (function_definition
+    (modifier)
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure))
+  (function_definition
+    (modifier)
+    (access_modifier)
+    function: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)))
+    body: (closure))
+  (declaration
+    (access_modifier)
+    name: (identifier)
+    value: (number_literal)))
+
+==========
+enum with plain constants
+==========
+enum Color { RED, GREEN, BLUE }
+---
+
+(source_file
+  (class_definition
+    name: (identifier)
+    body: (enum_body
+      (enum_constant
+        name: (identifier))
+      (enum_constant
+        name: (identifier))
+      (enum_constant
+        name: (identifier)))))
+
+==========
+enum with arguments, fields and a constructor
+==========
+enum Env {
+    DEV('dev'), PROD('prod'),
+    ;
+    final String id
+    def label() { id }
+}
+---
+
+(source_file
+  (class_definition
+    name: (identifier)
+    body: (enum_body
+      (enum_constant
+        name: (identifier)
+        args: (argument_list
+          (string
+            (string_content))))
+      (enum_constant
+        name: (identifier)
+        args: (argument_list
+          (string
+            (string_content))))
+      (declaration
+        (modifier)
+        type: (identifier)
+        name: (identifier))
+      (function_definition
+        function: (identifier)
+        parameters: (parameter_list)
+        body: (closure
+          (identifier))))))

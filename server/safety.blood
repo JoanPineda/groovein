@@ -1,0 +1,316 @@
+/// Lo que impide un renombrado que dejaría el código roto sin avisar. Ante la duda, se niega y
+/// dice dónde está la duda.
+namespace groovein
+
+priv fn line_at(text: str, offset: u64) -> u64 {
+    LineIndex.build(text).line_of(offset) + 1u64
+}
+
+/// El nombre del archivo sin carpeta ni `.groovy`.
+priv fn stem_of(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.is_empty() { return "" }
+    let name: str = parts[parts.len() - 1u64].clone()
+    if !name.ends_with(".groovy") { return name }
+    name[0..name.len() - 7u64].clone()
+}
+
+/// Si `a` y `b` solo pueden diferir en que la primera letra sea mayúscula o minúscula.
+priv fn same_but_first(a: str, b: str) -> bool {
+    a.len() == b.len() && !a.is_empty() && (a.byte(0u64) | 32u8) == (b.byte(0u64) | 32u8)
+        && a[1..a.len()] == b[1..b.len()]
+}
+
+/// `Title` de `getTitle`, `setTitle` o `isTitle`.
+priv fn accessor_rest(word: str) -> Option<str> {
+    let skip: u64 = if word.starts_with("get") || word.starts_with("set") {
+        3u64
+    } else if word.starts_with("is") {
+        2u64
+    } else {
+        return .None
+    }
+    if word.len() <= skip || word.byte(skip) < 'A' || word.byte(skip) > 'Z' { return .None }
+    .Some(word[skip..word.len()].clone())
+}
+
+/// Nombres por los que Groovy o Java llaman sin que se escriban.
+priv fn is_called_by_the_language(name: str) -> bool {
+    match name {
+        "toString" | "equals" | "hashCode" | "compareTo" | "iterator" | "asBoolean" | "asType" | "plus" | "minus" | "multiply" | "div" | "getAt" | "putAt" | "leftShift" | "methodMissing" | "propertyMissing" | "invokeMethod" | "getProperty" | "setProperty" => true,
+        _ => false,
+    }
+}
+
+/// Las clases o interfaces que nombra la cabecera `extends X implements Y<Z>, W`.
+priv fn parents_of(heritage: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in heritage.replace("\n", " ").replace(",", " ").split(" ") {
+        let name: str = part.clone()
+        if name.contains("<") {
+            let pieces: Vec<str> = name.split("<")
+            name = pieces[0].clone()
+        }
+        if name.is_empty() || name == "extends" || name == "implements" { continue }
+        found.push(last_part(name))
+    }
+    found
+}
+
+/// Si la declaración que está en `name_lo` lleva `@Override`.
+priv fn is_override(text: str, name_lo: u64) -> bool {
+    let s: Source = Source.new(text)
+    let .Some(k) = s.at(name_lo) else { return false }
+    let at: u64 = k
+    while at > 0 {
+        at -= 1
+        if s.is(at, "{") || s.is(at, "}") || s.is(at, ";") { return false }
+        if s.is(at, "Override") && at > 0 && s.is(at - 1u64, "@") { return true }
+    }
+    false
+}
+
+/// La clase de `src/` donde está declarado el miembro que se renombra.
+priv fn owner_of(index: Index, target: Target) -> str {
+    let owner: str = ""
+    for file in index.sources {
+        if file.path != target.path { continue }
+        for class in file.classes {
+            // La última que lo contiene es la más interna.
+            if class.body_lo <= target.name_lo && target.name_lo <= class.body_hi { owner = class.name.clone() }
+        }
+    }
+    owner
+}
+
+/// Renombrar o buscar desde `def call` es hacerlo del `vars` entero: `call` no se escribe al usarlo.
+pub fn as_var(index: Index, move target: Target) -> Target {
+    if target.kind is .Function && target.name == "call" {
+        for file in index.vars {
+            if file.path == target.path {
+                return Target { kind: .Var, name: file.name.clone(), path: file.path.clone(), name_lo: target.name_lo }
+            }
+        }
+    }
+    target
+}
+
+/// Dos librerías con el mismo `vars/x.groovy` o la misma clase: cada uso apunta a una según cómo
+/// se cargue en Jenkins, y eso no se ve en los archivos.
+pub fn check_unique(index: Index, target: Target) needs { std.sys.Fs } fails { Refused } {
+    if target.kind is .Var || target.kind is .Function {
+        let file_name: str = stem_of(target.path)
+        let places: Vec<str> = []
+        for root in index.libraries() {
+            let candidate: str = std.path.join(root, "vars/$file_name.groovy")
+            if std.sys.Fs.exists(candidate) ?? false { places.push(candidate) }
+        }
+        if places.len() > 1u64 {
+            fail Refused { reason: "hay más de un `vars/$file_name.groovy` (${std.text.join(places, ", ")}); no sé a cuál apunta cada uso" }
+        }
+    }
+    if target.kind is .Class || target.kind is .Member {
+        let owner: str = if target.kind is .Class { target.name.clone() } else { owner_of(index, target) }
+        let own_package: str = ""
+        for file in index.sources {
+            if file.path == target.path { own_package = file.package_name.clone() }
+        }
+        for file in index.sources {
+            if file.path == target.path || file.package_name != own_package { continue }
+            for class in file.classes {
+                if class.name == owner {
+                    fail Refused { reason: "`$owner` también está en ${file.path}; no sé a cuál apunta cada uso" }
+                }
+            }
+        }
+    }
+}
+
+/// Un campo o método puede estar atado a otras cosas que no se van a cambiar: el propio lenguaje,
+/// una clase de la que viene o que lo hereda, o su forma de propiedad (`getX()` y `.x`).
+pub fn check_declaration(index: Index, target: Target, files: Vec<ScopeFile>) fails { Refused } {
+    if !(target.kind is .Member) { return }
+    let name: str = target.name
+    if is_called_by_the_language(name) {
+        fail Refused { reason: "Groovy o Java llaman a `$name` por su nombre; no se renombra" }
+    }
+    let owner: str = owner_of(index, target)
+    let parents: Vec<str> = []
+    for file in index.sources {
+        for class in file.classes {
+            if file.path == target.path && class.name == owner { parents = parents_of(class.heritage) }
+            if class.name != owner && parents_of(class.heritage).contains(owner) {
+                fail Refused { reason: "`${class.name}` extiende o implementa `$owner`; no sigo lo que se hereda" }
+            }
+        }
+    }
+    for file in index.sources {
+        for class in file.classes {
+            if !parents.contains(class.name) { continue }
+            for member in class.members {
+                if member.name == name { fail Refused { reason: "`$name` viene de `${class.name}`; no sigo lo que se hereda" } }
+            }
+        }
+    }
+    for file in files {
+        if file.path == target.path && is_override(file.text, target.name_lo) {
+            fail Refused { reason: "`$name` lleva @Override: viene de otra clase" }
+        }
+    }
+    // `getTitle()` también se escribe `.title`, y el campo `title` también `getTitle()`.
+    let property: Option<str> = accessor_rest(name)
+    for file in files {
+        let s: Source = Source.new(file.text)
+        for k in 0u64..s.count() {
+            if !s.is_kind(k, .Word) { continue }
+            let word: str = s.word(k)
+            let linked: bool = if property is .Some(rest) {
+                dot_before(s, k).is_some() && same_but_first(word, rest)
+            } else if accessor_rest(word) is .Some(rest) {
+                same_but_first(rest, name)
+            } else {
+                false
+            }
+            if linked {
+                let line: u64 = line_at(file.text, s.lexed.toks[k].lo)
+                fail Refused { reason: "Groovy une `$name` con `$word` (${file.path}:$line) como propiedad; renómbralos a mano" }
+            }
+        }
+    }
+}
+
+/// Si el nombre punto `.x` va seguido de algo que lo usa como un `vars`: `x(…)`, `x.f`, `x {`,
+/// `x 'a'`, `x variable`.
+priv fn used_as_var(s: Source, k: u64) -> bool {
+    let next: u64 = k + 1u64
+    s.is(next, "(") || s.is(next, "{") || s.is(next, ".") || s.is(next, "?.")
+        || s.is_kind(next, .Str) || s.is_kind(next, .Number)
+        || (s.is_kind(next, .Word) && !s.is(next, "in") && !s.is(next, "as") && !s.is(next, "instanceof"))
+}
+
+/// Si el token `k` es parte del nombre de un `package` o de un `import`: no es un uso.
+priv fn in_package_line(s: Source, k: u64) -> bool {
+    let first: u64 = k
+    while dot_before(s, first) is .Some(dot) {
+        if dot == 0 || !s.is_kind(dot - 1u64, .Word) { break }
+        first = dot - 1u64
+    }
+    first > 0 && (s.is(first - 1u64, "package") || s.is(first - 1u64, "import") || s.is(first - 1u64, "static"))
+}
+
+/// Cuántos sitios dudosos se nombran en el mensaje.
+priv const MAX_PLACES: u64 = 3
+
+/// Usos de `.nombre` que no se sabe a qué pertenecen. Si son de lo que se renombra y se quedan
+/// como están, el código deja de funcionar.
+pub fn check_doubtful(index: Index, parser: Parser, target: Target, files: Vec<ScopeFile>) needs { Native } fails { Refused } {
+    if !(target.kind is .Member) && !(target.kind is .Var) && !(target.kind is .Function) { return }
+    let owner: str = if target.kind is .Member { owner_of(index, target) } else { "" }
+    let file_name: str = stem_of(target.path)
+    let places: Vec<str> = []
+    let more: u64 = 0
+    for file in files {
+        if !file.text.contains(target.name) { continue }
+        let functions: Vec<Function> = functions_of(parser, file.text)
+        let here: Here = Here { path: file.path.clone(), source: Source.new(file.text) }
+        for k in 0u64..here.source.count() {
+            if !here.source.is_kind(k, .Word) || !here.source.is(k, target.name) { continue }
+            // `new Conf(image: 'a')` pone el campo `image` por su nombre.
+            if target.kind is .Member && is_map_key(here.source, k) {
+                if call_at(here.source, here.source.lexed.toks[k].lo) is .Some(call) {
+                    if starts_new(here.source, call.name) && here.source.is(call.name, owner) {
+                        let line: u64 = line_at(file.text, here.source.lexed.toks[k].lo)
+                        fail Refused { reason: "`${target.name}` se usa como clave al construir `$owner` en ${file.path}:$line; renómbralo a mano" }
+                    }
+                }
+            }
+            if dot_before(here.source, k).is_none() || in_package_line(here.source, k) { continue }
+            if leads_to(resolve(index, here, functions, k), target) { continue }
+            if receiver_known(index, here, functions, k) { continue }
+            let doubtful: bool = if target.kind is .Var {
+                used_as_var(here.source, k)
+            } else if target.kind is .Function {
+                // `ctx.log.info`: lo que va antes se llama como el archivo de `vars/`.
+                k >= 2u64 && here.source.is(k - 2u64, file_name)
+            } else {
+                true
+            }
+            if doubtful {
+                let line: u64 = line_at(file.text, here.source.lexed.toks[k].lo)
+                if places.len() < MAX_PLACES { places.push("${file.path}:$line") } else { more += 1 }
+            }
+        }
+    }
+    if places.is_empty() { return }
+    let rest: str = if more > 0 { " y $more más" } else { "" }
+    fail Refused { reason: "no sé qué hay antes de `.${target.name}` en ${std.text.join(places, ", ")}$rest; si es lo que renombras quedaría roto" }
+}
+
+priv fn is_visible(s: Source, locals: Vec<Local>, k: u64, name: str) -> bool {
+    for local in locals {
+        if local.from <= k && k <= local.to && s.is(local.at, name) { return true }
+    }
+    false
+}
+
+/// Si el nombre suelto `k` se está llamando: `x(…)`, `x {`, `x 'a'`, `x variable`.
+priv fn used_as_call(s: Source, k: u64) -> bool {
+    if dot_before(s, k).is_some() || is_map_key(s, k) { return false }
+    let next: u64 = k + 1u64
+    s.is(next, "(") || s.is(next, "{") || s.is_kind(next, .Str)
+        || (s.is_kind(next, .Word) && !s.is(next, "in") && !s.is(next, "as") && !s.is(next, "instanceof"))
+}
+
+/// Las llamadas que ya usan el nombre nuevo pasarían a apuntar a lo renombrado, sea un paso de
+/// Jenkins, de un plugin o una función.
+priv fn check_calls(target: Target, new_name: str, files: Vec<ScopeFile>) fails { Refused } {
+    if !(target.kind is .Var) && !(target.kind is .Function) && !(target.kind is .Member) { return }
+    for file in files {
+        // Un `vars` se ve desde todas partes; una función o un método, desde su archivo.
+        if !(target.kind is .Var) && file.path != target.path { continue }
+        if !file.text.contains(new_name) { continue }
+        let s: Source = Source.new(file.text)
+        for k in 0u64..s.count() {
+            if s.is_kind(k, .Word) && s.is(k, new_name) && used_as_call(s, k) {
+                fail Refused { reason: "`$new_name` ya se usa en ${file.path}:${line_at(file.text, s.lexed.toks[k].lo)}; quedaría apuntando a otra cosa" }
+            }
+        }
+    }
+}
+
+/// El nombre nuevo no puede estar ya ocupado donde se va a escribir: el cambio apuntaría a otra
+/// cosa.
+pub fn check_captured(parser: Parser, target: Target, new_name: str, files: Vec<ScopeFile>, hits: Vec<Hit>) needs { Native } fails { Refused } {
+    if target.kind is .Local { return }
+    check_calls(target, new_name, files)?
+    for f in 0u64..files.len() {
+        let touched: bool = hits.any { h => h.file == f }
+        if !touched { continue }
+        let text: str = files[f].text
+        let path: str = files[f].path
+        let s: Source = Source.new(text)
+        let locals: Vec<Local> = locals_in(s)
+        for hit in hits {
+            if hit.file != f { continue }
+            let .Some(k) = s.at(hit.lo) else { continue }
+            if dot_before(s, k).is_none() && is_visible(s, locals, k, new_name) {
+                fail Refused { reason: "en $path:${line_at(text, hit.lo)} ya hay una variable `$new_name` que taparía el cambio" }
+            }
+        }
+        // Un nombre de clase nuevo no puede ser algo que el archivo ya nombra (`String`, `Result`).
+        if target.kind is .Class {
+            for k in 0u64..s.count() {
+                if s.is_kind(k, .Word) && s.is(k, new_name) && dot_before(s, k).is_none() && !is_map_key(s, k) {
+                    fail Refused { reason: "`$new_name` ya se usa en $path:${line_at(text, s.lexed.toks[k].lo)}" }
+                }
+            }
+        }
+        if !(target.kind is .Var) && !(target.kind is .Class) { continue }
+        for function in functions_of(parser, text) {
+            if function.name == new_name { fail Refused { reason: "$path ya declara `$new_name`" } }
+        }
+        for import in imports_of(s) {
+            if import.alias == new_name { fail Refused { reason: "$path ya importa algo como `$new_name`" } }
+        }
+    }
+}

@@ -1,0 +1,670 @@
+/// Qué declaración hay detrás del nombre que está bajo el cursor.
+namespace groovein
+
+@derive(Copy, std.Eq)
+pub enum SymbolKind {
+    /// Un archivo de `vars/`, usado por su nombre.
+    Var,
+    Function,
+    Class,
+    Constructor,
+    Member,
+    Local,
+    Step,
+}
+
+/// Algo declarado en algún archivo.
+pub struct Symbol {
+    pub kind: SymbolKind,
+    /// El nombre con el que se usa.
+    pub name: str,
+    pub path: str,
+    /// El texto de ese archivo, y dónde está el nombre.
+    pub text: str,
+    pub name_lo: u64,
+    pub name_len: u64,
+    /// La firma, como se le muestra a quien escribe.
+    pub label: str,
+    pub doc: str,
+    /// Cada parámetro tal como aparece en `label`.
+    pub params: Vec<str>,
+    /// El tipo de un campo o lo que devuelve un método, si está escrito.
+    pub type_name: str,
+}
+
+/// El archivo desde el que se pregunta.
+pub struct Here {
+    pub path: str,
+    pub source: Source,
+}
+
+priv struct ClassRef {
+    file: u64,
+    class: u64,
+}
+
+/// El token de la palabra bajo el byte `offset` (o que termina justo ahí).
+pub fn word_at(s: Source, offset: u64) -> Option<u64> {
+    let ends: Option<u64> = .None
+    for k in 0u64..s.count() {
+        let tok: Tok = s.lexed.toks[k]
+        if !(tok.kind is .Word) { continue }
+        if tok.lo <= offset && offset < tok.hi { return .Some(k) }
+        if tok.hi == offset { ends = .Some(k) }
+    }
+    ends
+}
+
+priv fn is_dot(s: Source, k: u64) -> bool {
+    s.is(k, ".") || s.is(k, "?.") || s.is(k, "*.")
+}
+
+/// El punto que va antes del token `k`: `.`, `?.`, `*.`, `.&` o `.@`, aunque `k` esté en la
+/// línea siguiente.
+pub fn dot_before(s: Source, k: u64) -> Option<u64> {
+    if k == 0 { return .None }
+    let before: u64 = k - 1u64
+    while before > 0 && s.is_kind(before, .Newline) {
+        before -= 1
+    }
+    if is_dot(s, before) { return .Some(before) }
+    if (s.is(before, "&") || s.is(before, "@")) && before > 0 && s.is(before - 1u64, ".") {
+        return .Some(before - 1u64)
+    }
+    .None
+}
+
+/// El último token antes del punto `dot`, saltando líneas y comentarios: en una cadena de
+/// llamadas cada `.paso()` puede ir en su línea.
+priv fn before_dot(s: Source, dot: u64) -> Option<u64> {
+    let at: u64 = dot
+    while at > 0 {
+        at -= 1
+        if !(s.is_kind(at, .Newline) || s.is_kind(at, .Comment) || s.is_kind(at, .Doc)) { return .Some(at) }
+    }
+    .None
+}
+
+/// Si la expresión sigue al otro lado del salto de línea `at`: antes queda un operador o después
+/// empieza uno.
+priv fn continues(s: Source, at: u64) -> bool {
+    let previous: u64 = at
+    while previous > 0 && (s.is_kind(previous, .Newline) || s.is_kind(previous, .Comment)) {
+        previous -= 1
+    }
+    let next: u64 = at
+    while s.is_kind(next, .Newline) || s.is_kind(next, .Comment) {
+        next += 1
+    }
+    s.is_kind(previous, .Punct) || s.is_kind(next, .Punct)
+}
+
+/// `clave:` en los argumentos de una llamada o en un mapa. No lo son la primera rama de
+/// `x ? a : b` ni lo que va en `case a:`.
+pub fn is_map_key(s: Source, k: u64) -> bool {
+    if !s.is(k + 1u64, ":") { return false }
+    let depth: u64 = 0
+    let at: u64 = k
+    while at > 0 {
+        at -= 1
+        if s.is_kind(at, .Close) {
+            depth += 1
+        } else if s.is_kind(at, .Open) {
+            if depth == 0 { return true }
+            depth -= 1
+        } else if depth == 0 {
+            if s.is(at, "?") || s.is(at, "case") { return false }
+            if s.is(at, ",") || s.is(at, ";") { return true }
+            if s.is_kind(at, .Newline) && !continues(s, at) { return true }
+        }
+    }
+    true
+}
+
+/// La clase `name` declarada dentro de `outer`.
+priv fn nested_in(index: Index, outer: ClassRef, name: str) -> Option<ClassRef> {
+    let lo: u64 = index.sources[outer.file].classes[outer.class].body_lo
+    let hi: u64 = index.sources[outer.file].classes[outer.class].body_hi
+    for c in 0u64..index.sources[outer.file].classes.len() {
+        let at: u64 = index.sources[outer.file].classes[c].name_lo
+        if index.sources[outer.file].classes[c].name == name && at > lo && at < hi {
+            return .Some(ClassRef { file: outer.file, class: c })
+        }
+    }
+    .None
+}
+
+/// El nombre con puntos que termina en el token `k` (`org.acme.ci.Version`).
+priv fn dotted_to(s: Source, k: u64) -> str {
+    let first: u64 = k
+    while first >= 2u64 && is_dot(s, first - 1u64) && s.is_kind(first - 2u64, .Word) {
+        first -= 2
+    }
+    let out: str = s.word(first)
+    let at: u64 = first + 2u64
+    while at <= k {
+        out.push(".")
+        out.push(s.word(at))
+        at += 2
+    }
+    out
+}
+
+/// La clase cuyo nombre completo es `full`.
+priv fn class_by_full_name(index: Index, full: str) -> Option<ClassRef> {
+    for f in 0u64..index.sources.len() {
+        for c in 0u64..index.sources[f].classes.len() {
+            let package_name: str = index.sources[f].package_name
+            let name: str = index.sources[f].classes[c].name
+            let own: str = if package_name.is_empty() { name } else { "$package_name.$name" }
+            if own == full { return .Some(ClassRef { file: f, class: c }) }
+        }
+    }
+    .None
+}
+
+priv fn class_in_file(index: Index, path: str, name: str) -> Option<ClassRef> {
+    for f in 0u64..index.sources.len() {
+        if index.sources[f].path != path { continue }
+        for c in 0u64..index.sources[f].classes.len() {
+            if index.sources[f].classes[c].name == name { return .Some(ClassRef { file: f, class: c }) }
+        }
+    }
+    .None
+}
+
+/// Cómo se resuelve un nombre de clase desde este archivo: la propia, un `import`, el mismo
+/// paquete o el nombre completo.
+priv fn class_named(index: Index, here: Here, name: str) -> Option<ClassRef> {
+    if name.contains(".") {
+        if class_by_full_name(index, name) is .Some(found) { return .Some(found) }
+        // `Rel.Level`: una clase dentro de otra.
+        let inner: str = last_part(name)
+        if inner.len() + 1u64 >= name.len() { return .None }
+        let outer_name: str = name[0..name.len() - inner.len() - 1u64].clone()
+        let .Some(outer) = class_named(index, here, outer_name) else { return .None }
+        return nested_in(index, outer, inner)
+    }
+    if class_in_file(index, here.path, name) is .Some(found) { return .Some(found) }
+    let wildcards: Vec<str> = []
+    for import in imports_of(here.source) {
+        if import.is_static { continue }
+        if import.alias == name && !import.path.ends_with("*") {
+            if !import.path.contains(".") { return class_by_full_name(index, import.path) }
+            return class_named(index, here, import.path)
+        }
+        if import.path.ends_with(".*") { wildcards.push(import.path[0..import.path.len() - 1u64].clone()) }
+    }
+    let package_name: str = package_of(here.source)
+    let local: str = if package_name.is_empty() { name.clone() } else { "$package_name.$name" }
+    if class_by_full_name(index, local) is .Some(found) { return .Some(found) }
+    for prefix in wildcards {
+        if class_by_full_name(index, "$prefix$name") is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn starts_upper(word: str) -> bool {
+    !word.is_empty() && word.byte(0u64) >= 'A' && word.byte(0u64) <= 'Z'
+}
+
+/// El tipo de la variable que nombra el token `at` según lo que está escrito: `Tipo x`,
+/// `x = new Tipo(` o `x = Clase.metodo(` con un método que dice qué devuelve. Vale la
+/// declaración más cercana antes de su uso; si no hay, cualquiera de esa misma variable.
+priv fn type_of(index: Index, here: Here, at: u64) -> str {
+    let s: Source = here.source
+    let name: str = s.word(at)
+    let locals: Vec<Local> = locals_in(s)
+    let wanted: u64 = local_at(s, locals, at) ?? std.u64.MAX
+    let before: u64 = s.lexed.toks[at].lo
+    let best: str = ""
+    for k in 0u64..s.count() {
+        if !s.is_kind(k, .Word) || !s.is(k, name) { continue }
+        if dot_before(s, k).is_some() { continue }
+        if (local_at(s, locals, k) ?? std.u64.MAX) != wanted { continue }
+        let found: str = ""
+        if k > 0 && s.is_kind(k - 1u64, .Word) && starts_upper(s.word(k - 1u64)) {
+            found = dotted_to(s, k - 1u64)
+        } else if s.is(k + 1u64, "=") {
+            if s.is(k + 2u64, "new") && s.is_kind(k + 3u64, .Word) {
+                let last: u64 = k + 3u64
+                while is_dot(s, last + 1u64) && s.is_kind(last + 2u64, .Word) {
+                    last += 2
+                }
+                found = dotted_to(s, last)
+            } else if s.is_kind(k + 2u64, .Word) && is_dot(s, k + 3u64) && s.is_kind(k + 4u64, .Word) && s.is(k + 5u64, "(") {
+                if class_named(index, here, s.word(k + 2u64)) is .Some(owner) {
+                    for member in index.sources[owner.file].classes[owner.class].members {
+                        if member.name == s.word(k + 4u64) && !member.type_name.is_empty() {
+                            found = member.type_name.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_empty() { continue }
+        if s.lexed.toks[k].lo <= before || best.is_empty() { best = found }
+    }
+    if !best.is_empty() { return best }
+    // Un campo de una clase de este archivo.
+    for f in 0u64..index.sources.len() {
+        if index.sources[f].path != here.path { continue }
+        for class in index.sources[f].classes {
+            for member in class.members {
+                if member.kind is .Field && member.name == name { return member.type_name.clone() }
+            }
+        }
+    }
+    ""
+}
+
+priv fn var_path(index: Index, at: u64) -> str {
+    index.vars[at].path.clone()
+}
+
+priv fn function_symbol(index: Index, at: u64, f: u64, shown: str) -> Symbol {
+    let signature: str = index.vars[at].functions[f].signature()
+    let name_len: u64 = index.vars[at].functions[f].name.len()
+    let label: str = if shown.is_empty() { signature } else { "$shown${signature[name_len..signature.len()]}" }
+    Symbol {
+        kind: if shown.is_empty() { .Function } else { .Var },
+        name: if shown.is_empty() { index.vars[at].functions[f].name.clone() } else { shown.clone() },
+        path: var_path(index, at),
+        text: index.vars[at].text.clone(),
+        name_lo: index.vars[at].functions[f].name_lo,
+        name_len,
+        label,
+        doc: index.vars[at].functions[f].doc.clone(),
+        params: labels_of(index.vars[at].functions[f].params),
+        type_name: "",
+    }
+}
+
+priv fn var_functions(index: Index, at: u64, name: str, shown: str) -> Vec<Symbol> {
+    let found: Vec<Symbol> = []
+    for f in 0u64..index.vars[at].functions.len() {
+        if index.vars[at].functions[f].name == name { found.push(function_symbol(index, at, f, shown)) }
+    }
+    found
+}
+
+/// El propio archivo de `vars/`: su `call`, o su primera línea si no tiene.
+priv fn var_symbol(index: Index, at: u64) -> Vec<Symbol> {
+    let name: str = index.vars[at].name.clone()
+    let help: str = index.vars[at].help.clone()
+    let calls: Vec<Symbol> = var_functions(index, at, "call", name)
+    if calls.is_empty() {
+        return [Symbol {
+            kind: .Var,
+            name: name.clone(),
+            path: var_path(index, at),
+            text: index.vars[at].text.clone(),
+            name_lo: 0,
+            name_len: 0,
+            label: "vars/$name.groovy",
+            doc: help,
+            params: [],
+            type_name: "",
+        }]
+    }
+    if !help.is_empty() {
+        for i in 0u64..calls.len() {
+            let doc: str = calls[i].doc.clone()
+            calls[i].doc = if doc.is_empty() { help.clone() } else { "$doc\n\n$help" }
+        }
+    }
+    calls
+}
+
+priv fn class_symbol(index: Index, at: ClassRef) -> Symbol {
+    let keyword: str = index.sources[at.file].classes[at.class].keyword
+    let name: str = index.sources[at.file].classes[at.class].name
+    let heritage: str = index.sources[at.file].classes[at.class].heritage
+    let label: str = if heritage.is_empty() { "$keyword $name" } else { "$keyword $name $heritage" }
+    Symbol {
+        kind: .Class,
+        name: name.clone(),
+        path: index.sources[at.file].path.clone(),
+        text: index.sources[at.file].text.clone(),
+        name_lo: index.sources[at.file].classes[at.class].name_lo,
+        name_len: name.len(),
+        label,
+        doc: index.sources[at.file].classes[at.class].doc.clone(),
+        params: [],
+        type_name: "",
+    }
+}
+
+priv fn member_symbol(index: Index, at: ClassRef, m: u64) -> Symbol {
+    let kind: MemberKind = index.sources[at.file].classes[at.class].members[m].kind
+    let name: str = index.sources[at.file].classes[at.class].members[m].name
+    let type_name: str = index.sources[at.file].classes[at.class].members[m].type_name
+    let is_static: bool = index.sources[at.file].classes[at.class].members[m].is_static
+    let params: Vec<str> = labels_of(index.sources[at.file].classes[at.class].members[m].params)
+    let list: str = std.text.join(params, ", ")
+    let scope: str = if is_static { "static " } else { "" }
+    let shown: str = if type_name.is_empty() { "def" } else { type_name }
+    let label: str = match kind {
+        .Method => "$scope$shown $name($list)",
+        .Constructor => "$name($list)",
+        .Field => "$scope$shown $name",
+        .Constant => "${index.sources[at.file].classes[at.class].name}.$name",
+    }
+    Symbol {
+        kind: if kind is .Constructor { .Constructor } else { .Member },
+        name: name.clone(),
+        path: index.sources[at.file].path.clone(),
+        text: index.sources[at.file].text.clone(),
+        name_lo: index.sources[at.file].classes[at.class].members[m].name_lo,
+        name_len: name.len(),
+        label,
+        doc: index.sources[at.file].classes[at.class].members[m].doc.clone(),
+        params,
+        type_name: type_name.clone(),
+    }
+}
+
+priv fn members_named(index: Index, at: ClassRef, name: str) -> Vec<Symbol> {
+    let found: Vec<Symbol> = []
+    for m in 0u64..index.sources[at.file].classes[at.class].members.len() {
+        let member: str = index.sources[at.file].classes[at.class].members[m].name
+        let kind: MemberKind = index.sources[at.file].classes[at.class].members[m].kind
+        if member == name && !(kind is .Constructor) { found.push(member_symbol(index, at, m)) }
+    }
+    found
+}
+
+/// Los constructores de la clase, o la clase si no declara ninguno.
+priv fn constructors(index: Index, at: ClassRef) -> Vec<Symbol> {
+    let found: Vec<Symbol> = []
+    for m in 0u64..index.sources[at.file].classes[at.class].members.len() {
+        let kind: MemberKind = index.sources[at.file].classes[at.class].members[m].kind
+        if kind is .Constructor { found.push(member_symbol(index, at, m)) }
+    }
+    if found.is_empty() { found.push(class_symbol(index, at)) }
+    found
+}
+
+/// La clase de este archivo que contiene el byte `offset`.
+priv fn enclosing_class(index: Index, here: Here, offset: u64) -> Option<ClassRef> {
+    let best: Option<ClassRef> = .None
+    for f in 0u64..index.sources.len() {
+        if index.sources[f].path != here.path { continue }
+        for c in 0u64..index.sources[f].classes.len() {
+            let lo: u64 = index.sources[f].classes[c].body_lo
+            let hi: u64 = index.sources[f].classes[c].body_hi
+            // La última que lo contiene es la más interna.
+            if lo <= offset && offset <= hi { best = .Some(ClassRef { file: f, class: c }) }
+        }
+    }
+    best
+}
+
+priv fn local_symbol(here: Here, k: u64, kind: SymbolKind, label: str, doc: str, move params: Vec<str>) -> Symbol {
+    let tok: Tok = here.source.lexed.toks[k]
+    Symbol {
+        kind,
+        name: here.source.word(k),
+        path: here.path.clone(),
+        text: here.source.text.clone(),
+        name_lo: tok.lo,
+        name_len: tok.hi - tok.lo,
+        label: label.clone(),
+        doc: doc.clone(),
+        params,
+        type_name: "",
+    }
+}
+
+/// Las funciones declaradas en este mismo archivo (un Jenkinsfile puede tener las suyas).
+priv fn local_functions(here: Here, functions: Vec<Function>, name: str) -> Vec<Symbol> {
+    let found: Vec<Symbol> = []
+    for f in functions {
+        if f.name != name { continue }
+        if here.source.at(f.name_lo) is .Some(k) {
+            found.push(local_symbol(here, k, .Function, f.signature(), f.doc, labels_of(f.params)))
+        }
+    }
+    found
+}
+
+/// La variable local o el parámetro que nombra el token `k`.
+priv fn local_variable(here: Here, k: u64) -> Vec<Symbol> {
+    let s: Source = here.source
+    let .Some(at) = local_at(s, locals_in(s), k) else { return [] }
+    let typed: bool = at > 0 && s.is_kind(at - 1u64, .Word)
+    let declared: str = if typed { "${s.word(at - 1u64)} ${s.word(at)}" } else { s.word(at) }
+    [local_symbol(here, at, .Local, declared, "", [])]
+}
+
+/// Cuántas llamadas encadenadas se siguen para saber de qué tipo es un resultado.
+priv const MAX_CHAIN: u32 = 32
+
+priv fn is_script_word(word: str) -> bool {
+    word == "this" || word == "steps" || word == "script"
+}
+
+/// Los globales del pipeline cuyas propiedades no son de ninguna librería.
+priv fn is_pipeline_global(word: str) -> bool {
+    word == "env" || word == "params" || word == "currentBuild"
+}
+
+priv fn members_or_nested(index: Index, at: ClassRef, name: str) -> Vec<Symbol> {
+    let found: Vec<Symbol> = members_named(index, at, name)
+    if !found.is_empty() { return found }
+    if nested_in(index, at, name) is .Some(inner) { return [class_symbol(index, inner)] }
+    []
+}
+
+/// La clase `name` tal como se entiende en el archivo `path`, que es el que la nombra como tipo.
+priv fn class_seen_from(index: Index, here: Here, path: str, name: str) -> Option<ClassRef> {
+    if class_in_file(index, path, name) is .Some(found) { return .Some(found) }
+    for source in index.sources {
+        if source.path != path || source.package_name.is_empty() { continue }
+        if class_by_full_name(index, "${source.package_name}.$name") is .Some(found) { return .Some(found) }
+    }
+    class_named(index, here, name)
+}
+
+/// La clase de lo que devuelve la llamada que termina en el `)` del token `close`, si se sabe.
+priv fn call_type(index: Index, here: Here, functions: Vec<Function>, close: u64, depth: u32) -> Option<ClassRef> {
+    if depth >= MAX_CHAIN { return .None }
+    let s: Source = here.source
+    let .Some(open) = s.pair(close) else { return .None }
+    if open == 0 || !s.is_kind(open - 1u64, .Word) { return .None }
+    let m: u64 = open - 1u64
+    if starts_new(s, m) { return class_named(index, here, dotted_to(s, m)) }
+    for symbol in resolve_within(index, here, functions, m, depth + 1u32) {
+        if !(symbol.kind is .Member) || symbol.type_name.is_empty() { continue }
+        if class_seen_from(index, here, symbol.path, symbol.type_name) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// Si se sabe qué es lo que va antes del punto de `.nombre`. Si no se sabe, ese uso podría ser
+/// de cualquier cosa.
+pub fn receiver_known(index: Index, here: Here, functions: Vec<Function>, k: u64) -> bool {
+    let s: Source = here.source
+    let .Some(dot) = dot_before(s, k) else { return true }
+    let .Some(q) = before_dot(s, dot) else { return false }
+    if s.is_kind(q, .Str) { return true }
+    if s.is_kind(q, .Close) { return call_type(index, here, functions, q, 0u32).is_some() }
+    if !s.is_kind(q, .Word) { return false }
+    let word: str = s.word(q)
+    if is_script_word(word) || is_pipeline_global(word) { return true }
+    if dot_before(s, q) is .Some(outer_dot) {
+        if class_named(index, here, dotted_to(s, q)).is_some() { return true }
+        let .Some(r) = before_dot(s, outer_dot) else { return false }
+        if is_pipeline_global(s.word(r)) { return true }
+        if !is_script_word(s.word(r)) { return false }
+    }
+    let type_name: str = type_of(index, here, q)
+    if !type_name.is_empty() { return type_name != "Object" }
+    index.find(word).is_some() || class_named(index, here, word).is_some() || starts_upper(word)
+}
+
+/// Lo que `import static` trae con el nombre `name`.
+priv fn static_imports(index: Index, here: Here, name: str) -> Vec<Symbol> {
+    for import in imports_of(here.source) {
+        if !import.is_static { continue }
+        if import.path.ends_with(".*") {
+            if class_by_full_name(index, import.path[0..import.path.len() - 2u64].clone()) is .Some(at) {
+                let found: Vec<Symbol> = members_named(index, at, name)
+                if !found.is_empty() { return found }
+            }
+        } else if import.alias == name {
+            let member: str = last_part(import.path)
+            if member.len() + 1u64 >= import.path.len() { continue }
+            if class_by_full_name(index, import.path[0..import.path.len() - member.len() - 1u64].clone()) is .Some(at) {
+                return members_named(index, at, member)
+            }
+        }
+    }
+    []
+}
+
+/// Las declaraciones a las que se refiere el token `k`. Puede haber varias (sobrecargas).
+/// `functions` son las funciones que declara el propio archivo.
+pub fn resolve(index: Index, here: Here, functions: Vec<Function>, k: u64) -> Vec<Symbol> {
+    resolve_within(index, here, functions, k, 0u32)
+}
+
+priv fn resolve_within(index: Index, here: Here, functions: Vec<Function>, k: u64, depth: u32) -> Vec<Symbol> {
+    let s: Source = here.source
+    if !s.is_kind(k, .Word) { return [] }
+    let name: str = s.word(k)
+    let offset: u64 = s.lexed.toks[k].lo
+
+    // `import org.acme.ci.Version`, `new org.acme.ci.Version(...)`.
+    let full: str = dotted_to(s, k)
+    if full.contains(".") {
+        if class_by_full_name(index, full) is .Some(at) {
+            if k >= 1u64 && starts_new(s, k) { return constructors(index, at) }
+            return [class_symbol(index, at)]
+        }
+    }
+
+    if is_map_key(s, k) { return [] }
+    // Con `this.`, `steps.` o `script.` delante no se trata de una variable local.
+    let dot: Option<u64> = dot_before(s, k)
+    let dotted: bool = dot.is_some()
+
+    if dot is .Some(at_dot) {
+        let .Some(q) = before_dot(s, at_dot) else { return [] }
+        if s.is_kind(q, .Close) {
+            // `Version.parse(x).bump()`, `new Version(1).bump()`.
+            if call_type(index, here, functions, q, depth) is .Some(at) { return members_or_nested(index, at, name) }
+            return []
+        }
+        if !s.is_kind(q, .Word) { return [] }
+        let qualifier: str = s.word(q)
+        if !is_script_word(qualifier) {
+            if dot_before(s, q) is .Some(outer_dot) {
+                // `org.acme.ci.Version.parse`, `Rel.Level.MAJOR`.
+                if class_named(index, here, dotted_to(s, q)) is .Some(at) { return members_or_nested(index, at, name) }
+                // `this.log.info`, `steps.log.info`.
+                let .Some(r) = before_dot(s, outer_dot) else { return [] }
+                if !is_script_word(s.word(r)) { return [] }
+            }
+            let type_name: str = type_of(index, here, q)
+            if !type_name.is_empty() {
+                if class_named(index, here, type_name) is .Some(at) { return members_or_nested(index, at, name) }
+                return []
+            }
+            if index.find(qualifier) is .Some(at) { return var_functions(index, at, name, "") }
+            if class_named(index, here, qualifier) is .Some(at) { return members_or_nested(index, at, name) }
+            return []
+        }
+    } else if starts_new(s, k) {
+        if class_named(index, here, name) is .Some(at) { return constructors(index, at) }
+        return []
+    }
+
+    if !dotted {
+        let local: Vec<Symbol> = local_variable(here, k)
+        if !local.is_empty() { return local }
+    }
+    if enclosing_class(index, here, offset) is .Some(at) {
+        let own: Vec<Symbol> = members_named(index, at, name)
+        if !own.is_empty() { return own }
+        if index.sources[at.file].classes[at.class].name == name { return constructors(index, at) }
+    }
+    let own_functions: Vec<Symbol> = local_functions(here, functions, name)
+    if !own_functions.is_empty() { return own_functions }
+    if !dotted {
+        let imported: Vec<Symbol> = static_imports(index, here, name)
+        if !imported.is_empty() { return imported }
+    }
+    if index.find(name) is .Some(at) { return var_symbol(index, at) }
+    if class_named(index, here, name) is .Some(at) { return [class_symbol(index, at)] }
+    if is_call(s, k) {
+        if step_named(name, blocks_around(s, k)) is .Some(found) { return [step_symbol(found)] }
+    }
+    []
+}
+
+/// Si tras el nombre vienen argumentos o un bloque: `x(`, `x {`, `x 'a'`, `x clave:`.
+priv fn is_call(s: Source, k: u64) -> bool {
+    s.is(k + 1u64, "(") || s.is(k + 1u64, "{") || s.is_kind(k + 1u64, .Str)
+        || (s.is_kind(k + 1u64, .Word) && s.is(k + 2u64, ":"))
+}
+
+/// Un paso de Jenkins: tiene firma y ayuda, pero no un archivo a donde ir.
+priv fn step_symbol(found: Step) -> Symbol {
+    Symbol {
+        kind: .Step,
+        name: found.name.clone(),
+        path: "",
+        text: "",
+        name_lo: 0,
+        name_len: 0,
+        label: found.signature(),
+        doc: found.doc.clone(),
+        params: found.params.clone(),
+        type_name: "",
+    }
+}
+
+/// Si el nombre (quizá con puntos) que termina en `k` sigue a `new`.
+fn starts_new(s: Source, k: u64) -> bool {
+    let first: u64 = k
+    while first >= 2u64 && is_dot(s, first - 1u64) && s.is_kind(first - 2u64, .Word) {
+        first -= 2
+    }
+    first >= 1u64 && s.is(first - 1u64, "new")
+}
+
+/// La llamada en cuyos paréntesis está el byte `offset`: el token del nombre y en qué argumento
+/// va el cursor.
+pub struct Call {
+    pub name: u64,
+    pub argument: u64,
+}
+
+pub fn call_at(s: Source, offset: u64) -> Option<Call> {
+    let commas: u64 = 0
+    let depth: u64 = 0
+    let k: u64 = s.count()
+    while k > 0 {
+        k -= 1
+        if s.lexed.toks[k].lo >= offset { continue }
+        if s.is_kind(k, .Close) {
+            depth += 1
+        } else if s.is_kind(k, .Open) {
+            if depth > 0 {
+                depth -= 1
+            } else if s.is(k, "(") {
+                if k == 0 || !s.is_kind(k - 1u64, .Word) { return .None }
+                return .Some(Call { name: k - 1u64, argument: commas })
+            } else if s.is(k, "[") {
+                // Un mapa o lista como argumento: las comas de dentro no cuentan.
+                commas = 0
+            } else {
+                return .None
+            }
+        } else if depth == 0 && s.is(k, ",") {
+            commas += 1
+        }
+    }
+    .None
+}

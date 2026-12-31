@@ -1,0 +1,16 @@
+# Compilados, registros y descargas
+/server/build/
+/server/logs/
+/tools/node_modules/
+/tools/.build/
+
+# Utilidad que traía la gramática, con un binario compilado; no se usa
+/server/vendor/tree-sitter-groovy/treesexpy/
+
+# De tree-sitter solo se compila el runtime
+/server/vendor/tree-sitter/*
+!/server/vendor/tree-sitter/LICENSE
+!/server/vendor/tree-sitter/lib/
+/server/vendor/tree-sitter/lib/*
+!/server/vendor/tree-sitter/lib/include/
+!/server/vendor/tree-sitter/lib/src/

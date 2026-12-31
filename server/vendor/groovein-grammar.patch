@@ -1,0 +1,2125 @@
+diff --git a/grammar.js b/grammar.js
+index df3fe83..68f0ae4 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -18,11 +18,7 @@ const PREC = {
+   STATEMENT: 17
+ }
+ 
+-const regexp_or = (regexes) => new RegExp(regexes.map(r =>'(?:('+r.source+'))').join('|'))
+-
+-const VARIABLE_REGEX = /[$_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00F8\u0100-\uFFFE][$_0-9a-zA-Z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00F8\u0100-\uFFFE]*/
+-const CONSTANT_REGEX = /[_A-Z][$_0-9A-Z]*/
+-const IDENTIFIER_REGEX = regexp_or([VARIABLE_REGEX, CONSTANT_REGEX])
++const IDENTIFIER_REGEX = /[$_a-zA-Z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00F8\u0100-\uFFFE][$_0-9a-zA-Z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00F8\u0100-\uFFFE]*/
+ const TYPE_REGEX =  /[A-Z][$_0-9a-zA-Z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00F8\u0100-\uFFFE]*/
+ 
+ const list_of = (e) => seq(
+@@ -30,6 +26,15 @@ const list_of = (e) => seq(
+   seq(e, optional(',')),
+ )
+ 
++// Tokens used inside /** */. None of them can run over a closing "*/", and all
++// outrank the "//" and "/*" comment tokens, which are extras and would otherwise
++// match inside a doc comment.
++const DOC_STARS = token(prec(2, /\*+/))
++const DOC_END = token(prec(2, /\*+\//))
++const DOC_FIRST_LINE = token(prec(3, /[^*@\s]([^*\n.]|\*+[^*\/\n.])*\.?/))
++const DOC_TEXT = token(prec(2, /([^*\s@]|\*+[^*\/\s@])([^*\s@]|[^*\s]@|\*+[^*\/\s@])*/))
++const DOC_NAME = token(prec(4, /[$_a-zA-Z\u00C0-\uFFFE][$_0-9a-zA-Z\u00C0-\uFFFE]*/))
++
+ module.exports = grammar({
+   name: 'groovy',
+ 
+@@ -41,13 +46,24 @@ module.exports = grammar({
+     [$._callable_expression, $.juxt_function_call],
+     [$._callable_expression, $._juxt_argument_list],
+     [$._juxtable_expression, $._juxt_argument_list],
++    // "java.util.Map m" (a declaration) against "a.b c" (a call)
++    [$._juxtable_expression, $._qualified_type],
++    [$.dotted_identifier, $._qualified_type],
++    [$._declarator, $.parameter],
++    [$._command_call, $._juxtable_expression],
++    [$._callable_expression, $.juxt_function_call, $._type],
++    [$.juxt_function_call, $._type],
+   ],
+ 
++  // Inlined so that "Type name" stays one shared prefix for declarations,
++  // methods and closure parameters: an extra reduction here would force the
++  // parser to fork, and that hurts recovery in half-written files.
++  inline: $ => [$._declared_type, $._method_head, $._name],
++
+   rules: {
+     source_file: $ => seq(
+       optional($.shebang),
+-      repeat($._statement),
+-      optional($.pipeline)
++      repeat(choice($.pipeline, $._statement)),
+     ),
+ 
+     shebang: $ => seq(
+@@ -85,7 +101,9 @@ module.exports = grammar({
+       optional(';')
+     )),
+ 
+-    label: $ => seq(field('name', $.identifier), ":"),
++    // labels are rare: when "x = f key: v" could also be "x = f" plus a label,
++    // it is a call
++    label: $ => prec.dynamic(-1, seq(field('name', $._name), ":")),
+ 
+     access_op: ($) =>
+       choice(
+@@ -125,6 +143,7 @@ module.exports = grammar({
+     ),
+ 
+     groovy_import: $ => seq(
++      repeat($.annotation), // @Grab, @Library
+       'import',
+       optional($.modifier),
+       field('import', alias($._import_name, $.qualified_name)),
+@@ -136,22 +155,30 @@ module.exports = grammar({
+       )
+     ),
+ 
+-    groovy_package: $ => seq('package', alias($._import_name, $.qualified_name)),
++    groovy_package: $ => seq(
++      repeat($.annotation),
++      'package',
++      alias($._import_name, $.qualified_name),
++    ),
+ 
+     annotation: $ => prec.right(seq(
+       '@',
+-      alias(token.immediate(regexp_or([IDENTIFIER_REGEX, TYPE_REGEX])), $.identifier),
++      alias(token.immediate(IDENTIFIER_REGEX), $.identifier),
+       optional($.argument_list),
+     )),
+ 
+-    assertion: $ => seq('assert', $._expression),
++    assertion: $ => prec.right(seq(
++      'assert',
++      $._expression,
++      optional(seq(choice(':', ','), $._expression)),
++    )),
+ 
+     assignment: $ => prec(-1, choice( //??? is -1 ok here? (fixes conflict with expression for ++)
+       seq(
+-        choice($._juxtable_expression, $.parenthesized_expression),
++        choice($._juxtable_expression, $._type_identifier, $.parenthesized_expression),
+         choice('=', '**=', '*=', '/=', '%=', '+=', '-=',
+           '<<=', '>>=', '>>>=', '&=', '^=', '|=', '?='),
+-        $._expression
++        $._value
+       ),
+       $.increment_op,
+     )),
+@@ -186,7 +213,6 @@ module.exports = grammar({
+           ["!in", PREC.COMPARE],
+           ["instanceof", PREC.COMPARE],
+           ["!instanceof", PREC.COMPARE],
+-          ["as", PREC.COMPARE],
+           ["==", PREC.COMPARE_EQ],
+           ["!=", PREC.COMPARE_EQ],
+           ["<=>", PREC.COMPARE_EQ],
+@@ -203,25 +229,115 @@ module.exports = grammar({
+         ].map(([operator, precedence]) =>
+           prec.left(precedence, seq($._expression, operator, $._expression))
+         ),
+-        prec.right(PREC.POW, seq($._expression, "**", $._expression))
++        prec.right(PREC.POW, seq($._expression, "**", $._expression)),
++        prec.left(PREC.COMPARE, seq($._expression, "as", $._type)),
+       ),
+ 
+     boolean_literal: $ => choice('true', 'false'),
+ 
++    // One shared rule, so every definition accepts modifiers in any order.
++    _modifiers: $ => repeat1(choice($.access_modifier, $.modifier)),
++
++    // "def" may precede modifiers: "def static x()".
++    _declared_type: $ => choice(
++      field('type', $._type),
++      seq(field('type', 'def'), optional($._modifiers)),
++    ),
++
++    // What comes before a method name. Groovy needs a type, "def" or a modifier.
++    _method_head: $ => choice(
++      seq(optional($._modifiers), $._declared_type),
++      $._modifiers,
++    ),
++
+     class_definition: $ => seq(
+       repeat($.annotation),
+-      optional($.access_modifier),
+-      repeat($.modifier),
+-      choice('@interface', 'interface', 'class'),
+-      field('name', choice($.identifier, $._type_identifier)),
+-      optional(field('generics', $.generic_parameters)),
+-      optional(seq(
+-        'extends',
+-        field('superclass', $._primary_expression),
+-      )),
++      optional($._modifiers),
++      choice(
++        seq(
++          choice('@interface', 'interface', 'class', 'trait'),
++          field('name', choice($.identifier, $._type_identifier)),
++          optional(field('generics', $.generic_parameters)),
++          // an interface may extend several
++          optional(seq(
++            'extends',
++            field('superclass', $._class_name),
++            repeat(seq(',', field('superclass', $._class_name))),
++          )),
++          optional($._implements),
++          field('body', alias($._class_body, $.closure)),
++        ),
++        seq(
++          'enum',
++          field('name', choice($.identifier, $._type_identifier)),
++          optional($._implements),
++          field('body', $.enum_body),
++        ),
++      ),
++    ),
++
++    _implements: $ => seq(
++      'implements',
++      field('interfaces', $._class_name),
++      repeat(seq(',', field('interfaces', $._class_name))),
++    ),
++
++    // A class named in a position where only a type can appear.
++    _class_name: $ => choice(
++      $.identifier,
++      $._type_identifier,
++      alias($._dotted_name, $.dotted_identifier),
++      alias($._generic_class_name, $.type_with_generics),
++    ),
++
++    _dotted_name: $ => seq(
++      choice($.identifier, $._type_identifier),
++      repeat1(seq('.', choice($.identifier, $._type_identifier))),
++    ),
++
++    _generic_class_name: $ => seq(
++      choice($.identifier, $._type_identifier, alias($._dotted_name, $.dotted_identifier)),
++      $.generics,
++    ),
++
++    // A class body is a "closure" node in the tree, but only here can a
++    // constructor appear: elsewhere "Name(x) { }" is a call with a closure.
++    _class_body: $ => seq('{', repeat($._class_member), '}'),
++
++    _class_member: $ => choice($.constructor_definition, $._statement),
++
++    // Named after the class, so capitalized.
++    constructor_definition: $ => prec(4, seq(
++      repeat($.annotation),
++      optional($._modifiers),
++      field('function', $._type_identifier),
++      field('parameters', $.parameter_list),
++      optional($._throws),
+       field('body', $.closure),
++    )),
++
++    _throws: $ => prec.right(seq(
++      'throws',
++      field('throws', $._class_name),
++      repeat(seq(',', field('throws', $._class_name))),
++    )),
++
++    // Members either follow the constants or a lone ";" (no constants).
++    enum_body: $ => seq(
++      '{',
++      optional(choice(
++        seq(';', repeat($._class_member)),
++        seq(list_of($.enum_constant), optional(';'), repeat($._class_member)),
++      )),
++      '}'
+     ),
+ 
++    enum_constant: $ => prec.right(seq(
++      repeat($.annotation),
++      field('name', choice($.identifier, $._type_identifier)),
++      optional(field('args', $.argument_list)),
++    )),
++
+     generic_parameters: $ => seq(
+       '<',
+       list_of($.generic_param),
+@@ -247,75 +363,106 @@ module.exports = grammar({
+ 
+     comment: $ => choice(
+       /\/\/[^\n]*/,
++      token(/\/\*\*+\//), // "/**/" and banners: not the start of a doc comment
+       seq('/*', /[^*]*\*+([^/*][^*]*\*+)*\//), // not sure why comments work better as seq
+     ),
+ 
+-    groovy_doc: $ =>
+-      // seq('/**', /[^*]*\*+([^/*][^*]*\*+)*\//),
+-      seq(
+-        '/**',
+-        // optional(
+-          token.immediate(/[*\n\s]+/),
+-          alias(token.immediate(/[^\n\.]+[\.]?/), $.first_line),
+-        // ),
+-        repeat(
+-          choice(
+-            // /[^*\s]*(\*[^/][^*\s]+)*/
+-            $.groovy_doc_param,
+-            $.groovy_doc_throws,
+-            $.groovy_doc_tag,
+-            $.groovy_doc_at_text,
+-            /([^@*]|\*[^/])([^*\s@]|[^\s\n]@|\*[^/])+/,
+-          ),
+-        ),
+-        '*/'
+-      ),
+-
+-    groovy_doc_param: $ => seq (
+-      '@param',
+-      $.identifier
++    groovy_doc: $ => seq(
++      '/**',
++      repeat(DOC_STARS),
++      optional(seq(
++        choice(alias(DOC_FIRST_LINE, $.first_line), $._doc_tagged),
++        repeat(choice(DOC_STARS, $._doc_tagged, DOC_TEXT)),
++      )),
++      DOC_END,
+     ),
+ 
+-    groovy_doc_throws: $ => seq (
+-      '@throws',
+-      $.identifier
++    _doc_tagged: $ => choice(
++      $.groovy_doc_param,
++      $.groovy_doc_throws,
++      $.groovy_doc_tag,
++      $.groovy_doc_at_text,
+     ),
+ 
+-    groovy_doc_tag: $ =>
+-      /@[a-z]+/,
++    groovy_doc_param: $ => prec.right(seq(
++      token(prec(2, '@param')),
++      optional(alias(DOC_NAME, $.identifier))
++    )),
+ 
+-    groovy_doc_at_text: $ =>
+-      /@[^@\s*]*/,
++    groovy_doc_throws: $ => prec.right(seq(
++      token(prec(2, '@throws')),
++      optional(alias(DOC_NAME, $.identifier))
++    )),
++
++    groovy_doc_tag: $ => token(prec(2, /@[a-z]+/)),
++
++    groovy_doc_at_text: $ => token(prec(2, /@[^@\s*]*/)),
+ 
+     declaration: $ => seq(
+       repeat($.annotation),
+-      optional($.access_modifier),
+       choice(
++        seq(optional($._modifiers), '_'),
+         seq(
+-          repeat($.modifier),
+-          choice(
+-            '_',
+-            seq(
+-              choice(field('type', $._type), 'def'),
+-              field('name', $.identifier),
+-              optional(seq('=', field('value', $._expression)))
+-            ),
+-          )
++          $._method_head,
++          $._declarator,
++          repeat(seq(',', $._declarator)),
+         ),
++        // def (a, b) = x
+         seq(
+-          repeat1($.modifier),
+-          choice(
+-            '_',
+-            seq(
+-              optional(choice(field('type', $._type), 'def')),
+-              field('name', $.identifier),
+-              optional(seq('=', field('value', $._expression)))
+-            ),
+-          )
++          $._method_head,
++          '(',
++          list_of($._tuple_element),
++          ')',
++          '=',
++          field('value', $._value),
+         ),
+       ),
+     ),
+ 
++    // same precedence as "parameter": after "{ String a" both stay open until
++    // "->" (or its absence) decides
++    _declarator: $ => prec.right(-1, seq(
++      field('name', $._name),
++      optional(seq('=', field('value', $._value))),
++    )),
++
++    _tuple_element: $ => seq(
++      optional(field('type', choice($._type, 'def'))),
++      field('name', $._name),
++    ),
++
++    // Where a value is expected, "x = sh script: 'a'" and "x = tool 'node'"
++    // are calls too.
++    _value: $ => choice(
++      $._expression,
++      alias($._command_call, $.juxt_function_call),
++    ),
++
++    // Newlines mean nothing to this grammar, so a call without parentheses is
++    // only accepted here when its first argument cannot start a new statement:
++    // "key: value" or a quoted string. "def x = y⏎ echo z" stays two statements.
++    // No precedence: "a⏎ b = 1" and "a b: 1" share a prefix, so the parser must
++    // hold both until ":" or "=" shows up (see conflicts and "label").
++    _command_call: $ => seq(
++      field('function', choice($.identifier, $.dotted_identifier)),
++      field('args', alias($._command_arguments, $.argument_list)),
++    ),
++
++    _command_arguments: $ => prec.right(seq(
++      choice(
++        alias($._command_map_item, $.map_item),
++        alias($._quoted_string, $.string),
++      ),
++      repeat(seq(',', choice($.map_item, $._expression))),
++    )),
++
++    // no "(" or "/" here: those are "f(x)" and a division
++    _command_map_item: $ => seq(
++      field('key', choice($._name, alias($._quoted_string, $.string))),
++      ':',
++      field('value', $._expression),
++    ),
++
+     parenthesized_expression: ($) =>
+       prec(PREC.PRIORITY, choice(
+         seq("(",
+@@ -369,19 +516,22 @@ module.exports = grammar({
+ 
+     for_parameters: $ => seq (
+       '(',
+-      field('initializer', optional(seq(
++      field('initializer', optional(choice(
+         $.declaration,
+-        repeat(seq(',', $.assignment))
++        seq($.assignment, repeat(seq(',', $.assignment))),
+       ))),
+       ';',
+       field('condition', optional($._expression)),
+       ';',
++      // not _statement: "def a, b" would be ambiguous there
+       field('increment', optional(seq(
+-        $._statement,
+-        repeat(seq(',', $._statement))
++        $._for_step,
++        repeat(seq(',', $._for_step))
+       ))),
+       ')',
+     ),
++    _for_step: $ => choice($.assignment, $._expression),
++
+     for_loop: $ => seq(
+       'for',
+       $.for_parameters,
+@@ -394,8 +544,10 @@ module.exports = grammar({
+     for_in_loop: $ => prec(1, seq(
+       'for',
+       '(',
+-      field('variable', $.identifier),
+-      'in',
++      optional($._modifiers),
++      optional(field('type', choice($._type, 'def'))),
++      field('variable', $._name),
++      choice('in', ':'),
+       field('collection', $._expression),
+       ')',
+       field('body', choice(
+@@ -404,11 +556,20 @@ module.exports = grammar({
+       )),
+     )),
+ 
+-    function_call: $ => prec.left(2, seq( //higher precedence than juxt_function_call
+-      field('function', $._callable_expression),
+-      field('args', $.argument_list),
++    function_call: $ => prec.left(2, choice( //higher precedence than juxt_function_call
++      seq(
++        field('function', $._callable_expression),
++        field('args', $.argument_list),
++      ),
++      // "a.each { }": a call whose only argument is the trailing closure
++      seq(
++        field('function', choice($._juxtable_expression, $._type_identifier)),
++        field('args', alias($._trailing_closure, $.argument_list)),
++      ),
+     )),
+ 
++    _trailing_closure: $ => prec(2, seq($.closure)),
++
+     __immediately_invoked_closure: $ => prec.left(2,
+       seq(field('function', $.closure), field('args', $.argument_list))
+     ),
+@@ -421,7 +582,8 @@ module.exports = grammar({
+       prec.left(seq(
+         '(',
+         optional(
+-          list_of(choice($.map_item, $._expression)),
++          // "name = value" is how annotations pass them
++          list_of(choice($.map_item, $._expression, $.assignment)),
+         ),
+         ')'
+       )),
+@@ -432,37 +594,51 @@ module.exports = grammar({
+ 
+     parameter_list: $ => prec(1, seq(
+       '(',
+-      optional(list_of($.parameter)),
++      optional(list_of(alias($._method_parameter, $.parameter))),
+       ')'
+     )),
+ 
+     parameter: $ => prec(-1, seq(
+       optional(field('type', choice($._type, 'def'))),
+-      field('name', $.identifier),
++      field('name', $._name),
++      optional(seq('=', field('value', $._expression))),
++    )),
++
++    // Method parameters also take "final", annotations and varargs; a closure
++    // head cannot, or it would be taken for a statement.
++    _method_parameter: $ => prec(-1, seq(
++      repeat(choice($.annotation, $.modifier)),
++      optional(field('type', choice($._type, 'def'))),
++      optional('...'),
++      field('name', $._name),
+       optional(seq('=', field('value', $._expression))),
+     )),
+ 
+     function_declaration: $ => prec(2, seq(
+       repeat($.annotation),
+-      optional($.access_modifier),
+-      repeat($.modifier),
+-      field('type', choice($._type, 'def')),
+-      field('function', choice($.identifier, $.quoted_identifier)),
++      // same head as function_definition: a separate one would make the parser
++      // decide before it has seen whether a body follows
++      $._method_head,
++      field('function', choice($._name, $.quoted_identifier)),
+       field('parameters', $.parameter_list),
++      optional($._throws),
+     )),
+ 
+     function_definition: $ => prec(3, seq(
+       repeat($.annotation),
+-      optional($.access_modifier),
+-      repeat($.modifier),
+-      field('type', choice($._type, 'def')),
+-      field('function', choice($.identifier, $.quoted_identifier)),
++      $._method_head,
++      field('function', choice($._name, $.quoted_identifier)),
+       field('parameters', $.parameter_list),
++      optional($._throws),
+       field('body', $.closure), //TODO: optional return
+     )),
+ 
+     identifier: $ => IDENTIFIER_REGEX,
+-    _type_identifier: $ => alias(TYPE_REGEX, $.identifier),
++    // Also matched by "identifier": where both fit, a capitalised word is a type
++    // name, as in Groovy's own "Foo bar" heuristic. A rule that takes any name
++    // has to list both (_name).
++    _type_identifier: $ => alias(token(prec(1, TYPE_REGEX)), $.identifier),
++    _name: $ => choice($.identifier, $._type_identifier),
+     quoted_identifier: $ => choice(
+       $._plain_string,
+       $._interpolate_string,
+@@ -492,11 +668,25 @@ module.exports = grammar({
+       ']',
+     )),
+ 
+-    juxt_function_call: $ => seq(
+-      field('function', $._juxtable_expression),
+-      field('args', alias($._juxt_argument_list, $.argument_list)),
++    juxt_function_call: $ => choice(
++      seq(
++        field('function', $._juxtable_expression),
++        field('args', alias($._juxt_argument_list, $.argument_list)),
++      ),
++      // "MY_STEP 'a'": a capitalised step. Only before a string, which rules out
++      // a declaration ("Foo bar") but not a quoted method name ('Foo "a b"()'),
++      // so both are tried (same precedence as _type, see conflicts).
++      prec(2, seq(
++        field('function', $._type_identifier),
++        field('args', alias($._string_arguments, $.argument_list)),
++      )),
+     ),
+ 
++    _string_arguments: $ => prec.right(seq(
++      alias($._quoted_string, $.string),
++      repeat(seq(',', choice($.map_item, $._expression))),
++    )),
++
+     _juxt_argument_list: $ => {
+       const juxt_argument = choice(
+         $.map_item,
+@@ -505,7 +695,6 @@ module.exports = grammar({
+         $.ternary_op,
+         $.unary_op,
+         $.access_op,
+-        $.closure,
+         alias("null", $.null),
+         $.number_literal,
+         $.boolean_literal,
+@@ -517,10 +706,12 @@ module.exports = grammar({
+         $.dotted_identifier,
+         $.identifier,
+         $.index,
++        $._type_identifier,
+       )
+ 
++      // a closure as the first argument is left to function_call
+       return prec.left(2,
+-        seq(juxt_argument, repeat(seq(',', juxt_argument)))
++        seq(juxt_argument, repeat(seq(',', choice(juxt_argument, $.closure))))
+       )
+     },
+ 
+@@ -578,7 +769,7 @@ module.exports = grammar({
+     //   $.closure,
+     // ),
+ 
+-    return: $ => prec.right(1, seq('return', optional($._expression))), //??????
++    return: $ => prec.right(1, seq('return', optional($._value))), //??????
+ 
+     string: $ => choice(
+       $._plain_string,
+@@ -609,7 +800,12 @@ module.exports = grammar({
+       ),
+     ),
+ 
+-    _interpolate_string: $ => choice(
++    // the strings that can start the arguments of a command call
++    _quoted_string: $ => choice($._plain_string, $._gstring),
++
++    _interpolate_string: $ => choice($._gstring, $._slashy_string),
++
++    _gstring: $ => choice(
+       seq(
+         '"',
+         repeat(choice(
+@@ -636,6 +832,9 @@ module.exports = grammar({
+           ))),
+         '"""',
+       ),
++    ),
++
++    _slashy_string: $ => choice(
+       seq( // slashy string, only slashes can be escaped
+         '/',
+         repeat1(choice(
+@@ -644,7 +843,8 @@ module.exports = grammar({
+           alias(/\\[^\/]/, $.string_content),
+           $.interpolation,
+         )),
+-        '/',
++        // a "$" just before the closing slash is literal: /x$/
++        choice('/', seq(alias('$', $.string_content), token.immediate('/'))),
+       ),
+       seq( // dollar slashy string
+         '$/',
+@@ -675,7 +875,7 @@ module.exports = grammar({
+       choice(
+         seq(
+           '{',
+-          $._expression,
++          $._value,
+           '}',
+         ),
+         alias(token.immediate(/[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)*/), $.identifier),
+@@ -716,21 +916,7 @@ module.exports = grammar({
+         $._statement,
+         $.closure,
+       )),
+-      optional(
+-        seq(
+-          'catch',
+-          '(',
+-          field(
+-            'catch_exception',
+-            choice(
+-              $.declaration,
+-              $._expression
+-            ),
+-          ), //TODO multi-catch
+-          ')',
+-          field('catch_body', $.closure),
+-        )
+-      ),
++      repeat($._catch_clause),
+       optional(
+         seq(
+           'finally',
+@@ -739,6 +925,25 @@ module.exports = grammar({
+       )
+     )),
+ 
++    _catch_clause: $ => seq(
++      'catch',
++      '(',
++      field('catch_exception', choice(
++        $.declaration,
++        $.identifier,
++        alias($._multi_catch, $.declaration),
++      )),
++      ')',
++      field('catch_body', $.closure),
++    ),
++
++    _multi_catch: $ => seq(
++      optional($._modifiers),
++      field('type', $._type),
++      repeat1(seq('|', field('type', $._type))),
++      field('name', $._name),
++    ),
++
+     builtintype: $ => choice(
+       'int',
+       'boolean',
+@@ -756,8 +961,18 @@ module.exports = grammar({
+       $.array_type, //TODO: int[5]?
+       $.type_with_generics,
+       $._type_identifier,
++      alias($._qualified_type, $.dotted_identifier),
+     )),
+ 
++    // "java.util.Map": any segments ending in a class name, so that
++    // "steps.echo msg" stays a call.
++    _qualified_type: $ => seq(
++      $._name,
++      repeat(seq('.', $._name)),
++      '.',
++      $._type_identifier,
++    ),
++
+     array_type: $ => seq($._type, '[]'),
+ 
+     access_modifier: $ => choice(
+@@ -769,16 +984,44 @@ module.exports = grammar({
+     modifier: $ => choice(
+       'static',
+       'final',
+-      'synchronized'
++      'synchronized',
++      'abstract',
++      'transient',
++      'volatile',
++      'native',
+     ),
+ 
+-    //TODO diamond operator
+-    type_with_generics: $ => seq($._type, $.generics),
++    // above comparisons, so that "x as List<String>" is not "(x as List) < ..."
++    type_with_generics: $ => prec(PREC.TOP, seq($._type, $.generics)),
++
++    generics: $ => seq('<', optional(list_of(choice($._type_argument, $._wildcard))), '>'),
++
++    // Like _type, but a qualified name is one token here: building it from any
++    // identifier made a half-written "List<" swallow the lines after it.
++    _type_argument: $ => choice(
++      $.builtintype,
++      $._type_identifier,
++      alias($._qualified_token, $.dotted_identifier),
++      alias($._argument_array, $.array_type),
++      alias($._argument_with_generics, $.type_with_generics),
++    ),
++    _qualified_token: $ => token(prec(2, /([$_a-zA-Z][$_0-9a-zA-Z]*\.)+[A-Z][$_0-9a-zA-Z]*/)),
++    _argument_array: $ => seq($._type_argument, '[]'),
++    _argument_with_generics: $ => prec(PREC.TOP, seq($._type_argument, $.generics)),
++
++    _wildcard: $ => seq('?', optional(seq(choice('extends', 'super'), $._type_argument))),
++
++    // "new ArrayList<String>()", "new HashMap<>()"
++    _generic_new: $ => seq(
++      field('function', alias($._new_generic_type, $.type_with_generics)),
++      field('args', $.argument_list),
++    ),
+ 
+-    generics: $ => seq('<', list_of($._type), '>'),
++    _new_generic_type: $ => prec(PREC.TOP, seq($._type_identifier, $.generics)),
+ 
+     unary_op: $ =>
+       choice(
++        prec.left(PREC.TOP, seq("new", alias($._generic_new, $.function_call))),
+         ...[
+           ["+", PREC.UNARY],
+           ["-", PREC.UNARY],
+diff --git a/test/corpus/accessop.test b/test/corpus/accessop.test
+index 34fb517..d7b4691 100644
+--- a/test/corpus/accessop.test
++++ b/test/corpus/accessop.test
+@@ -3,6 +3,7 @@ Method call on dotted identifier
+ ==========
+ x.y.z()
+ ---
++
+ (source_file
+   (function_call
+     function: (dotted_identifier
+diff --git a/test/corpus/annotation.test b/test/corpus/annotation.test
+index 9f9ba42..80cfe13 100644
+--- a/test/corpus/annotation.test
++++ b/test/corpus/annotation.test
+@@ -3,12 +3,14 @@ Annotate variable
+ ==========
+ @annotation def x = 5
+ ---
++
+ (source_file
+   (declaration
+     (annotation
+       (identifier))
+     name: (identifier)
+     value: (number_literal)))
++
+ ==========
+ Annotate function
+ ==========
+@@ -16,6 +18,7 @@ Annotate function
+ def f() {
+ }
+ ---
++
+ (source_file
+   (function_definition
+     (annotation
+@@ -25,6 +28,7 @@ def f() {
+     function: (identifier)
+     parameters: (parameter_list)
+     body: (closure)))
++
+ ==========
+ Annotate class
+ ==========
+@@ -32,6 +36,7 @@ Annotate class
+ static class f {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     (annotation
+@@ -41,17 +46,20 @@ static class f {
+     (modifier)
+     name: (identifier)
+     body: (closure)))
++
+ ==========
+ Create annotation
+ ==========
+ private @interface annotation {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     (access_modifier)
+     name: (identifier)
+     body: (closure)))
++
+ ==========
+ Multiple annotations
+ ==========
+@@ -60,6 +68,7 @@ Multiple annotations
+ static class f {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     (annotation
+diff --git a/test/corpus/binop.test b/test/corpus/binop.test
+index 4c68f67..0090471 100644
+--- a/test/corpus/binop.test
++++ b/test/corpus/binop.test
+@@ -3,6 +3,7 @@ Math order of operations
+ ==========
+ x = 1 + 2 * 3 - 2 ** 4
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -15,11 +16,13 @@ x = 1 + 2 * 3 - 2 ** 4
+       (binary_op
+         (number_literal)
+         (number_literal)))))
++
+ ==========
+ !in
+ ==========
+ x = 3 * 4 in y
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -28,11 +31,13 @@ x = 3 * 4 in y
+         (number_literal)
+         (number_literal))
+       (identifier))))
++
+ ==========
+ Right assoc for **
+ ==========
+ x = 1 ** 2 ** 3
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+diff --git a/test/corpus/class.test b/test/corpus/class.test
+index f319f80..53673cb 100644
+--- a/test/corpus/class.test
++++ b/test/corpus/class.test
+@@ -4,16 +4,19 @@ Basic class
+ class foo {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     name: (identifier)
+     body: (closure)))
++
+ ==========
+ Class with generics
+ ==========
+ class Bar<T extends Collection> {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     name: (identifier)
+@@ -22,12 +25,14 @@ class Bar<T extends Collection> {
+         name: (identifier)
+         superclass: (identifier)))
+     body: (closure)))
++
+ ==========
+ Modifiers
+ ==========
+ private static final class Baz {
+ }
+ ---
++
+ (source_file
+   (class_definition
+     (access_modifier)
+@@ -35,6 +40,7 @@ private static final class Baz {
+     (modifier)
+     name: (identifier)
+     body: (closure)))
++
+ ==========
+ Interface
+ ==========
+@@ -43,6 +49,7 @@ interface foo {
+   public int add(int x, int y)
+ }
+ ---
++
+ (source_file
+   (class_definition
+     name: (identifier)
+diff --git a/test/corpus/closure.test b/test/corpus/closure.test
+index e8d317c..0dcf309 100644
+--- a/test/corpus/closure.test
++++ b/test/corpus/closure.test
+@@ -5,13 +5,14 @@ def myClosure = {
+        foo()
+ }
+ ---
++
+ (source_file
+-      (declaration
++  (declaration
++    (identifier)
++    (closure
++      (function_call
+         (identifier)
+-        (closure
+-          (function_call
+-            (identifier)
+-            (argument_list)))))
++        (argument_list)))))
+ 
+ ==========
+ Closure with no args, no arrow, integer literal expression in body
+@@ -20,11 +21,12 @@ def myClosure = {
+        1
+ }
+ ---
++
+ (source_file
+-      (declaration
+-        (identifier)
+-        (closure
+-            (number_literal))))
++  (declaration
++    (identifier)
++    (closure
++      (number_literal))))
+ 
+ ==========
+ Closure with no args, arrow, function call in body
+@@ -34,13 +36,14 @@ def myClosure = {
+        foo()
+ }
+ ---
++
+ (source_file
+-      (declaration
++  (declaration
++    (identifier)
++    (closure
++      (function_call
+         (identifier)
+-        (closure
+-          (function_call
+-            (identifier)
+-            (argument_list)))))
++        (argument_list)))))
+ 
+ ==========
+ Closure with one arg
+@@ -50,16 +53,17 @@ def myClosure = {
+        y = a
+ }
+ ---
++
+ (source_file
+-      (declaration
++  (declaration
++    (identifier)
++    (closure
++      (parameter_list
++        (parameter
++          (identifier)))
++      (assignment
+         (identifier)
+-        (closure
+-          (parameter_list
+-            (parameter
+-              (identifier)))
+-          (assignment
+-            (identifier)
+-            (identifier)))))
++        (identifier)))))
+ 
+ ==========
+ Closure with multiple args
+@@ -69,17 +73,18 @@ def myClosure = {
+        y = a + b
+ }
+ ---
++
+ (source_file
+-      (declaration
++  (declaration
++    (identifier)
++    (closure
++      (parameter_list
++        (parameter
++          (identifier))
++        (parameter
++          (identifier)))
++      (assignment
+         (identifier)
+-        (closure
+-          (parameter_list
+-            (parameter
+-              (identifier))
+-            (parameter
+-              (identifier)))
+-          (assignment
+-            (identifier)
+-            (binary_op
+-              (identifier)
+-              (identifier))))))
++        (binary_op
++          (identifier)
++          (identifier))))))
+diff --git a/test/corpus/comment.test b/test/corpus/comment.test
+index 6d12b0c..05d145c 100644
+--- a/test/corpus/comment.test
++++ b/test/corpus/comment.test
+@@ -5,30 +5,36 @@ Shebang
+ pipeline {
+ }
+ ---
++
+ (source_file
+   (shebang)
+   (pipeline
+     (closure)))
++
+ ==========
+ Single line comment
+ ==========
+ //hello
+ x = 5 //TODO
+ ---
++
+ (source_file
+   (comment)
+   (assignment
+     (identifier)
+     (number_literal))
+   (comment))
++
+ ==========
+ Multiline comment
+ ==========
+ /*hello
+ * / */
+ ---
++
+ (source_file
+   (comment))
++
+ ==========
+ groovydoc
+ ==========
+@@ -41,6 +47,7 @@ groovydoc
+ */
+ x = hi
+ ---
++
+ (source_file
+   (groovy_doc
+     (first_line)
+@@ -53,6 +60,7 @@ x = hi
+   (assignment
+     (identifier)
+     (identifier)))
++
+ ==========
+ groovydoc with @TEXT
+ ==========
+@@ -61,6 +69,7 @@ hello world
+ @THIS_IS_TEXT @tag
+ */
+ ---
++
+ (source_file
+   (groovy_doc
+     (first_line)
+diff --git a/test/corpus/declaration.test b/test/corpus/declaration.test
+index 43d1e54..2636c74 100644
+--- a/test/corpus/declaration.test
++++ b/test/corpus/declaration.test
+@@ -3,17 +3,20 @@ Basic declaration
+ ==========
+ String x = "hello"
+ ---
++
+ (source_file
+   (declaration
+     type: (identifier)
+     name: (identifier)
+     value: (string
+       (string_content))))
++
+ ==========
+ Generic type
+ ==========
+ Map<String, int> m
+ ---
++
+ (source_file
+   (declaration
+     type: (type_with_generics
+@@ -22,11 +25,13 @@ Map<String, int> m
+         (identifier)
+         (builtintype)))
+     name: (identifier)))
++
+ ==========
+ Array type
+ ==========
+ int[][] x = [[]]
+ ---
++
+ (source_file
+   (declaration
+     type: (array_type
+@@ -35,11 +40,13 @@ int[][] x = [[]]
+     name: (identifier)
+     value: (list
+       (list))))
++
+ ==========
+ Declare without explicit type or def
+ ==========
+ @Field final myvar = 'hello'
+ ---
++
+ (source_file
+   (declaration
+     (annotation
+diff --git a/test/corpus/each.test b/test/corpus/each.test
+index a632fb9..2bf6ed5 100644
+--- a/test/corpus/each.test
++++ b/test/corpus/each.test
+@@ -5,8 +5,9 @@ Basic each loop
+   println("hello!" + it)
+ }
+ ---
++
+ (source_file
+-  (juxt_function_call
++  (function_call
+     function: (dotted_identifier
+       (list
+         (string
+@@ -25,13 +26,15 @@ Basic each loop
+               (string
+                 (string_content))
+               (identifier))))))))
++
+ ==========
+ Each loop on range syntax
+ ==========
+ (1..<5).each{println it}
+ ---
++
+ (source_file
+-  (juxt_function_call
++  (function_call
+     function: (dotted_identifier
+       (parenthesized_expression
+         (binary_op
+diff --git a/test/corpus/field_access.test b/test/corpus/field_access.test
+index aeaa098..1eda086 100644
+--- a/test/corpus/field_access.test
++++ b/test/corpus/field_access.test
+@@ -6,6 +6,7 @@ def plusThree = {it + 3}
+   .collect(plusThree)
+   .("ea"+"ch"){println it}
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+@@ -15,7 +16,7 @@ def plusThree = {it + 3}
+         args: (argument_list
+           (unary_op
+             (number_literal))))))
+-  (juxt_function_call
++  (function_call
+     function: (dotted_identifier
+       (function_call
+         function: (dotted_identifier
+@@ -38,6 +39,7 @@ def plusThree = {it + 3}
+           function: (identifier)
+           args: (argument_list
+             (identifier)))))))
++
+ ==========
+ Field access with immediately invoked closure
+ ==========
+@@ -46,6 +48,7 @@ def plusThree = {it + 3}
+ .collect(plusThree)
+ .({ return "each"}()){println it}
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+@@ -55,7 +58,7 @@ def plusThree = {it + 3}
+         args: (argument_list
+           (unary_op
+             (number_literal))))))
+-  (juxt_function_call
++  (function_call
+     function: (dotted_identifier
+       (function_call
+         function: (dotted_identifier
+@@ -79,12 +82,14 @@ def plusThree = {it + 3}
+           function: (identifier)
+           args: (argument_list
+             (identifier)))))))
++
+ ==========
+ Quoted field access
+ ==========
+ map."an identifier with a space";
+ map.'with-dash-signs';
+ ---
++
+ (source_file
+   (dotted_identifier
+     (identifier)
+diff --git a/test/corpus/for.test b/test/corpus/for.test
+index 0939968..ed2930d 100644
+--- a/test/corpus/for.test
++++ b/test/corpus/for.test
+@@ -5,6 +5,7 @@ for (int i = 0; i < 10; i++) {
+   println("hello!")
+ }
+ ---
++
+ (source_file
+   (for_loop
+     (for_parameters
+@@ -23,6 +24,7 @@ for (int i = 0; i < 10; i++) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Multiple initializers and increments
+ ==========
+@@ -30,23 +32,23 @@ for (int x = 0, y = 0; x + y < 10; x++, y *= 2) {
+   println("hello!")
+ }
+ ---
++
+ (source_file
+   (for_loop
+     (for_parameters
+       initializer: (declaration
+         type: (builtintype)
+         name: (identifier)
++        value: (number_literal)
++        name: (identifier)
+         value: (number_literal))
+-      initializer: (assignment
+-        (identifier)
+-        (number_literal))
+       condition: (binary_op
+         (binary_op
+           (identifier)
+           (identifier))
+         (number_literal))
+       increment: (increment_op
+-          (identifier))
++        (identifier))
+       increment: (assignment
+         (identifier)
+         (number_literal)))
+@@ -56,6 +58,7 @@ for (int x = 0, y = 0; x + y < 10; x++, y *= 2) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Infinite loop
+ ==========
+@@ -63,6 +66,7 @@ for (;;) {
+   println("to infinity and beyond")
+ }
+ ---
++
+ (source_file
+   (for_loop
+     (for_parameters)
+@@ -72,6 +76,7 @@ for (;;) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ For in expr
+ ==========
+@@ -79,6 +84,7 @@ for (x in m.values()) {
+   print("hello")
+ }
+ ---
++
+ (source_file
+   (for_in_loop
+     variable: (identifier)
+@@ -93,6 +99,7 @@ for (x in m.values()) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ For in range
+ ==========
+@@ -100,6 +107,7 @@ for (x in 1..5) {
+   print("hello")
+ }
+ ---
++
+ (source_file
+   (for_in_loop
+     variable: (identifier)
+diff --git a/test/corpus/function.test b/test/corpus/function.test
+index 5c24b80..0a356b1 100644
+--- a/test/corpus/function.test
++++ b/test/corpus/function.test
+@@ -3,16 +3,19 @@ Zero-argument function call
+ ==========
+ hello()
+ ---
++
+ (source_file
+   (function_call
+     function: (identifier)
+     args: (argument_list)))
++
+ ==========
+ One-argument function call
+ ==========
+ hello(24)
+ hello(24,)
+ ---
++
+ (source_file
+   (function_call
+     function: (identifier)
+@@ -22,12 +25,14 @@ hello(24,)
+     function: (identifier)
+     args: (argument_list
+       (number_literal))))
++
+ ==========
+ Map function call
+ ==========
+ hello(foo: bar, hello: world)
+ hello(foo: bar, hello: world,)
+ ---
++
+ (source_file
+   (function_call
+     function: (identifier)
+@@ -47,6 +52,7 @@ hello(foo: bar, hello: world,)
+       (map_item
+         key: (identifier)
+         value: (identifier)))))
++
+ ==========
+ Simple function definition
+ ==========
+@@ -54,6 +60,7 @@ def foo() {
+   echo("hello")
+ }
+ ---
++
+ (source_file
+   (function_definition
+     function: (identifier)
+@@ -64,6 +71,7 @@ def foo() {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Quoted function name
+ ==========
+@@ -71,6 +79,7 @@ def "get greeting"() {
+   return 1
+ }
+ ---
++
+ (source_file
+   (function_definition
+     function: (quoted_identifier
+@@ -79,6 +88,7 @@ def "get greeting"() {
+     body: (closure
+       (return
+         (number_literal)))))
++
+ ==========
+ Parameters
+ ==========
+@@ -86,6 +96,7 @@ def foo(int x, Boolean y = false) {
+   println("hi")
+ }
+ ---
++
+ (source_file
+   (function_definition
+     function: (identifier)
+@@ -103,6 +114,7 @@ def foo(int x, Boolean y = false) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Return
+ ==========
+@@ -112,6 +124,7 @@ def foo() {
+   return
+ }
+ ---
++
+ (source_file
+   (function_definition
+     function: (identifier)
+@@ -124,6 +137,7 @@ def foo() {
+       (return
+         (identifier))
+       (return))))
++
+ ==========
+ Juxtaposed function call
+ ==========
+@@ -132,6 +146,7 @@ g 3, 5
+ h foo
+ sh "hello"
+ ---
++
+ (source_file
+   (juxt_function_call
+     function: (identifier)
+@@ -148,15 +163,16 @@ sh "hello"
+     args: (argument_list
+       (number_literal)
+       (number_literal)))
+-        (juxt_function_call
+-          function: (identifier)
+-          args: (argument_list
+-            (identifier)))
++  (juxt_function_call
++    function: (identifier)
++    args: (argument_list
++      (identifier)))
+   (juxt_function_call
+     function: (identifier)
+     args: (argument_list
+       (string
+         (string_content)))))
++
+ ==========
+ Typed function
+ ==========
+@@ -164,6 +180,7 @@ int foo() {
+   return 4
+ }
+ ---
++
+ (source_file
+   (function_definition
+     type: (builtintype)
+@@ -172,11 +189,13 @@ int foo() {
+     body: (closure
+       (return
+         (number_literal)))))
++
+ ==========
+ Immediately invoked closure
+ ==========
+ ({return "each"}())
+ ---
++
+ (source_file
+   (parenthesized_expression
+     (function_call
+@@ -185,12 +204,14 @@ Immediately invoked closure
+           (string
+             (string_content))))
+       args: (argument_list))))
++
+ ==========
+ NOT an immediately invoked closure
+ ==========
+ def friend =
+ {return "hysm"}(1..2)
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+diff --git a/test/corpus/identifier_kinds.test b/test/corpus/identifier_kinds.test
+index 5648e7a..d91fe9e 100644
+--- a/test/corpus/identifier_kinds.test
++++ b/test/corpus/identifier_kinds.test
+@@ -6,6 +6,7 @@ String mazen = "hysm"
+ def hysm = "system"
+ import static docker.DockerImage.Platform
+ ---
++
+ (source_file
+   (if_statement
+     condition: (parenthesized_expression
+diff --git a/test/corpus/if.test b/test/corpus/if.test
+index ced343f..b39fcec 100644
+--- a/test/corpus/if.test
++++ b/test/corpus/if.test
+@@ -5,6 +5,7 @@ if(x == y) {
+   println("hello world")
+ }
+ ---
++
+ (source_file
+   (if_statement
+     condition: (parenthesized_expression
+@@ -17,6 +18,7 @@ if(x == y) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Else ifs
+ ==========
+@@ -28,6 +30,7 @@ if(a) {
+   error()
+ }
+ ---
++
+ (source_file
+   (if_statement
+     condition: (parenthesized_expression
+@@ -49,11 +52,13 @@ if(a) {
+         (function_call
+           function: (identifier)
+           args: (argument_list))))))
++
+ ==========
+ No braces
+ ==========
+ if (x) println(x) else println(y)
+ ---
++
+ (source_file
+   (if_statement
+     condition: (parenthesized_expression
+diff --git a/test/corpus/import.test b/test/corpus/import.test
+index 9739fad..31aac39 100644
+--- a/test/corpus/import.test
++++ b/test/corpus/import.test
+@@ -4,10 +4,12 @@ Basic import statement
+ import thing
+ 
+ ---
++
+ (source_file
+   (groovy_import
+     import: (qualified_name
+       (identifier))))
++
+ ==========
+ Import with alias
+ ==========
+@@ -15,22 +17,26 @@ Import with alias
+ import thing as other_thing
+ 
+ ---
++
+ (source_file
+   (groovy_import
+     import: (qualified_name
+       (identifier))
+     import_alias: (identifier)))
++
+ ==========
+ Import with dotted ident
+ ==========
+ import package.subpackage
+ 
+ ---
++
+ (source_file
+   (groovy_import
+     import: (qualified_name
+       (identifier)
+       (identifier))))
++
+ ==========
+ Star import
+ ==========
+@@ -38,6 +44,7 @@ import all_of_the_things.*
+ import java.util.*
+ 
+ ---
++
+ (source_file
+   (groovy_import
+     import: (qualified_name
+@@ -48,6 +55,7 @@ import java.util.*
+       (identifier)
+       (identifier))
+     (wildcard_import)))
++
+ ==========
+ Static import statement
+ ==========
+@@ -56,6 +64,7 @@ import static groovy.lang.*
+ import static Calendar.getInstance as now
+ 
+ ---
++
+ (source_file
+   (groovy_import
+     (modifier)
+diff --git a/test/corpus/indexing.test b/test/corpus/indexing.test
+index dd2cc79..c047a29 100644
+--- a/test/corpus/indexing.test
++++ b/test/corpus/indexing.test
+@@ -5,6 +5,7 @@ def a = [1,2,3]
+ def b = a[0]
+ a[0] = 2
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+diff --git a/test/corpus/label.test b/test/corpus/label.test
+index 74e1757..d95ac00 100644
+--- a/test/corpus/label.test
++++ b/test/corpus/label.test
+@@ -3,12 +3,14 @@ Basic labeled statement
+ ==========
+ label: def a = 1;
+ ---
++
+ (source_file
+   (label
+     name: (identifier))
+   (declaration
+     name: (identifier)
+     value: (number_literal)))
++
+ ==========
+ Spock test
+ ==========
+@@ -23,6 +25,7 @@ class Test {
+      }
+ }
+ ---
++
+ (source_file
+   (class_definition
+     name: (identifier)
+diff --git a/test/corpus/list.test b/test/corpus/list.test
+index 92b315e..1ad21a9 100644
+--- a/test/corpus/list.test
++++ b/test/corpus/list.test
+@@ -6,6 +6,7 @@ def empty = []
+ def trailing = [1, 2, 3,]
+ def nested = ["hello", ["world", ["three"]]]
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+diff --git a/test/corpus/map.test b/test/corpus/map.test
+index a6bd809..c60ad06 100644
+--- a/test/corpus/map.test
++++ b/test/corpus/map.test
+@@ -8,6 +8,7 @@ def expr_key = [(var): 3]
+ def nested = [a: "hello", c: [b: "world"]]
+ def str_key = ["hello": false]
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+@@ -58,5 +59,6 @@ def str_key = ["hello": false]
+     name: (identifier)
+     value: (map
+       (map_item
+-        key: (string (string_content))
++        key: (string
++          (string_content))
+         value: (boolean_literal)))))
+diff --git a/test/corpus/number.test b/test/corpus/number.test
+index fa45c43..ba8d655 100644
+--- a/test/corpus/number.test
++++ b/test/corpus/number.test
+@@ -14,6 +14,7 @@ x = [
+   1.000_001,
+ ]
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+diff --git a/test/corpus/package.test b/test/corpus/package.test
+index b602107..9832525 100644
+--- a/test/corpus/package.test
++++ b/test/corpus/package.test
+@@ -4,16 +4,19 @@ Basic package
+ package my_package_name
+ 
+ ---
++
+ (source_file
+   (groovy_package
+     (qualified_name
+       (identifier))))
++
+ ==========
+ Package with dotted ident
+ ==========
+ package com.yoursite
+ 
+ ---
++
+ (source_file
+   (groovy_package
+     (qualified_name
+diff --git a/test/corpus/realcode.test b/test/corpus/realcode.test
+index d93fcaa..1c1dcc8 100644
+--- a/test/corpus/realcode.test
++++ b/test/corpus/realcode.test
+@@ -22,6 +22,7 @@ Map<String, Closure> prepareSteps(def steps, def agentMap, def labelPrefix='') {
+   }
+ }
+ ---
++
+ (source_file
+   (groovy_import
+     (modifier)
+@@ -45,7 +46,7 @@ Map<String, Closure> prepareSteps(def steps, def agentMap, def labelPrefix='') {
+         name: (identifier)
+         value: (string)))
+     body: (closure
+-      (juxt_function_call
++      (function_call
+         function: (dotted_identifier
+           (dotted_identifier
+             (identifier)
+diff --git a/test/corpus/string.test b/test/corpus/string.test
+index 799122b..5d3b8b3 100644
+--- a/test/corpus/string.test
++++ b/test/corpus/string.test
+@@ -3,11 +3,13 @@ Basic double quoted string
+ ==========
+ x = "hello world"
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+     (string
+       (string_content))))
++
+ ==========
+ Escape sequences
+ ==========
+@@ -15,6 +17,7 @@ x = "hello\\world"
+ y = "hello\"world"
+ z = "hello \uff00 world"
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -34,6 +37,7 @@ z = "hello \uff00 world"
+       (string_content)
+       (escape_sequence)
+       (string_content))))
++
+ ==========
+ Slashy strings
+ ==========
+@@ -44,6 +48,7 @@ world
+ multiline/
+ r = /regex\d+/
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -65,6 +70,7 @@ r = /regex\d+/
+       (string_content)
+       (string_content)
+       (string_content))))
++
+ ==========
+ interpolation
+ ==========
+@@ -72,6 +78,7 @@ x = "hello ${name}"
+ x = "hello ${3 + 4 * 2}!"
+ x = "hello \${3 + 4 * 2}"
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -96,6 +103,7 @@ x = "hello \${3 + 4 * 2}"
+       (string_content)
+       (escape_sequence)
+       (string_content))))
++
+ ==========
+ Multiline string
+ ==========
+@@ -108,6 +116,7 @@ plain backslashes \
+ and ${interpolation}
+ """
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -122,11 +131,13 @@ and ${interpolation}
+       (string_content)
+       (interpolation
+         (identifier)))))
++
+ ==========
+ Multiline edge case trailing quotes before interpolation
+ ==========
+ print("""hello world ""${0}""")
+ ---
++
+ (source_file
+   (function_call
+     function: (identifier)
+@@ -135,12 +146,14 @@ print("""hello world ""${0}""")
+         (string_content)
+         (interpolation
+           (number_literal))))))
++
+ ==========
+ Single quoted string
+ ==========
+ x = 'a + b \' + c'
+ y = 'a + $3'
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -152,17 +165,20 @@ y = 'a + $3'
+     (identifier)
+     (string
+       (string_content))))
++
+ ==========
+ Multiline single quoted string
+ ==========
+ x = '''multiline string " with
+ a bunch'' of quotes'''
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+     (string
+       (string_content))))
++
+ ==========
+ Dollar slashy string
+ ==========
+@@ -177,6 +193,7 @@ $dotted.interp
+ $/ escaped slash
+ /$
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+diff --git a/test/corpus/structure.test b/test/corpus/structure.test
+index ae387ca..0e77d4c 100644
+--- a/test/corpus/structure.test
++++ b/test/corpus/structure.test
+@@ -5,6 +5,7 @@ def a = 1
+ String b = 2
+ pipeline {}
+ ---
++
+ (source_file
+   (declaration
+     name: (identifier)
+@@ -15,6 +16,7 @@ pipeline {}
+     value: (number_literal))
+   (pipeline
+     (closure)))
++
+ ==========
+ Jenkins-specific structure
+ ==========
+@@ -37,6 +39,7 @@ pipeline {
+   }
+ }
+ ---
++
+ (source_file
+   (pipeline
+     (closure
+@@ -44,7 +47,7 @@ pipeline {
+         function: (identifier)
+         args: (argument_list
+           (identifier)))
+-      (juxt_function_call
++      (function_call
+         function: (identifier)
+         args: (argument_list
+           (closure
+@@ -54,7 +57,7 @@ pipeline {
+                 (string
+                   (string_content))
+                 (closure
+-                  (juxt_function_call
++                  (function_call
+                     function: (identifier)
+                     args: (argument_list
+                       (closure
+@@ -73,17 +76,18 @@ pipeline {
+                 (string
+                   (string_content))
+                 (closure
+-                  (juxt_function_call
++                  (function_call
+                     function: (identifier)
+                     args: (argument_list
+                       (closure
+-                        (juxt_function_call
++                        (function_call
+                           function: (identifier)
+                           args: (argument_list
+                             (closure
+                               (declaration
+                                 name: (identifier)
+                                 value: (identifier)))))))))))))))))
++
+ ==========
+ Jenkins-import underscore
+ ==========
+@@ -92,6 +96,7 @@ Jenkins-import underscore
+ pipeline {
+ }
+ ---
++
+ (source_file
+   (declaration
+     (annotation
+diff --git a/test/corpus/switch.test b/test/corpus/switch.test
+index e981ea7..fac3d2e 100644
+--- a/test/corpus/switch.test
++++ b/test/corpus/switch.test
+@@ -11,6 +11,7 @@ switch(x) {
+     h()
+ }
+ ---
++
+ (source_file
+   (switch_statement
+     value: (parenthesized_expression
+diff --git a/test/corpus/ternary.test b/test/corpus/ternary.test
+index c0ba101..74e834e 100644
+--- a/test/corpus/ternary.test
++++ b/test/corpus/ternary.test
+@@ -3,6 +3,7 @@ Simple ternary expression
+ ==========
+ String x = condition ? "a" : "b"
+ ---
++
+ (source_file
+   (declaration
+     type: (identifier)
+@@ -13,6 +14,7 @@ String x = condition ? "a" : "b"
+         (string_content))
+       else: (string
+         (string_content)))))
++
+ ==========
+ Deep ternary expression
+ ==========
+@@ -20,6 +22,7 @@ int y = (x + 3 < 2 ? 0 :
+   (x - 1 == 2 ? 1 : 2)
+ )
+ ---
++
+ (source_file
+   (declaration
+     type: (builtintype)
+diff --git a/test/corpus/try.test b/test/corpus/try.test
+index f47471a..bf6ad5a 100644
+--- a/test/corpus/try.test
++++ b/test/corpus/try.test
+@@ -7,6 +7,7 @@ try {
+   print("fail")
+ }
+ ---
++
+ (source_file
+   (try_statement
+     body: (closure
+@@ -22,6 +23,7 @@ try {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Try catch finally
+ ==========
+@@ -33,6 +35,7 @@ try {
+   print("finally")
+ }
+ ---
++
+ (source_file
+   (try_statement
+     body: (closure
+diff --git a/test/corpus/unaryop.test b/test/corpus/unaryop.test
+index a025c74..7a84071 100644
+--- a/test/corpus/unaryop.test
++++ b/test/corpus/unaryop.test
+@@ -4,6 +4,7 @@ Unary precedence
+ x =  5 ** ++y
+ x = ~5 ** y
+ ---
++
+ (source_file
+   (assignment
+     (identifier)
+@@ -17,6 +18,7 @@ x = ~5 ** y
+       (unary_op
+         (number_literal))
+       (identifier))))
++
+ ==========
+ The `new` keyword, TODO: remove from unary ops
+ ==========
+@@ -28,6 +30,7 @@ steps.add([(Platform.ALL): { def ctx ->
+   }
+ }])
+ ---
++
+ (source_file
+   (groovy_import
+     import: (qualified_name
+diff --git a/test/corpus/while.test b/test/corpus/while.test
+index d2d52a7..7b26442 100644
+--- a/test/corpus/while.test
++++ b/test/corpus/while.test
+@@ -5,6 +5,7 @@ while (x < 5) {
+   print("hello")
+ }
+ ---
++
+ (source_file
+   (while_loop
+     condition: (parenthesized_expression
+@@ -17,6 +18,7 @@ while (x < 5) {
+         args: (argument_list
+           (string
+             (string_content)))))))
++
+ ==========
+ Do while loop
+ ==========
+@@ -24,6 +26,7 @@ do {
+   print(x--)
+ } while (x > 0)
+ ---
++
+ (source_file
+   (do_while_loop
+     body: (closure

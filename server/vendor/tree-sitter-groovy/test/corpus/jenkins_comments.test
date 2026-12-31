@@ -1,0 +1,52 @@
+==========
+doc comment on one line does not swallow the next definition
+==========
+/** Does it. More text. */
+def f() {}
+/** Staging **/
+def g() {}
+---
+
+(source_file
+  (groovy_doc
+    (first_line))
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure))
+  (groovy_doc
+    (first_line))
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure)))
+
+==========
+doc comment that starts with a tag, has no text, or contains a URL
+==========
+/**
+ * @param x see http://a.b/c
+ * @return {@code y}
+ */
+/** */
+/**/
+/** see http://a.b/c */
+/***** banner *****/
+x = 1
+---
+
+(source_file
+  (groovy_doc
+    (groovy_doc_param
+      (identifier))
+    (groovy_doc_tag)
+    (groovy_doc_tag))
+  (groovy_doc)
+  (comment)
+  (groovy_doc
+    (first_line))
+  (groovy_doc
+    (first_line))
+  (assignment
+    (identifier)
+    (number_literal)))

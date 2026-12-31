@@ -1,0 +1,271 @@
+/// Buscar referencias y renombrar.
+///
+/// Cada aparición del nombre se resuelve como lo haría "ir a la definición": solo cuenta si lleva
+/// a la misma declaración. Así no se tocan otras cosas que se llamen igual.
+namespace groovein
+
+/// Lo que se busca.
+pub struct Target {
+    pub kind: SymbolKind,
+    pub name: str,
+    pub path: str,
+    pub name_lo: u64,
+}
+
+pub fn target_of(symbols: Vec<Symbol>) -> Option<Target> {
+    if symbols.is_empty() { return .None }
+    let kind: SymbolKind = symbols[0].kind
+    // Un constructor es su clase.
+    let as_class: SymbolKind = if kind is .Constructor { .Class } else { kind }
+    .Some(Target { kind: as_class, name: symbols[0].name.clone(), path: symbols[0].path.clone(), name_lo: symbols[0].name_lo })
+}
+
+priv fn leads_to(symbols: Vec<Symbol>, target: Target) -> bool {
+    for symbol in symbols {
+        if symbol.path != target.path || symbol.name != target.name { continue }
+        let kind: SymbolKind = symbol.kind
+        let same: bool = match target.kind {
+            .Class => kind is .Class || kind is .Constructor,
+            .Local => kind is .Local && symbol.name_lo == target.name_lo,
+            _ => kind == target.kind,
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Un archivo donde buscar.
+pub struct ScopeFile {
+    pub path: str,
+    pub text: str,
+}
+
+/// Una aparición: el archivo (índice en la lista) y los bytes que ocupa.
+@derive(Copy)
+pub struct Hit {
+    pub file: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub fn occurrences(index: Index, parser: Parser, target: Target, files: Vec<ScopeFile>) -> Vec<Hit> needs { Native } {
+    let hits: Vec<Hit> = []
+    for f in 0u64..files.len() {
+        // Lo local no sale de su archivo.
+        if target.kind is .Local && files[f].path != target.path { continue }
+        if !files[f].text.contains(target.name) { continue }
+        let text: str = files[f].text
+        let functions: Vec<Function> = functions_of(parser, text)
+        let here: Here = Here { path: files[f].path.clone(), source: Source.new(text) }
+        for k in 0u64..here.source.count() {
+            if !here.source.is_kind(k, .Word) || !here.source.is(k, target.name) { continue }
+            if leads_to(resolve(index, here, functions, k), target) {
+                let tok: Tok = here.source.lexed.toks[k]
+                hits.push(Hit { file: f, lo: tok.lo, hi: tok.hi })
+            }
+        }
+    }
+    hits
+}
+
+/// Por qué no se renombra.
+pub struct Refused { pub reason: str }
+
+priv fn is_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        let letter: bool = std.text.is_ascii_alpha(b) || b == '_'
+        if !(letter || (i > 0 && std.text.is_ascii_digit(b))) { return false }
+    }
+    true
+}
+
+priv fn is_reserved(name: str) -> bool {
+    match name {
+        "as" | "assert" | "break" | "case" | "catch" | "class" | "continue" | "def" | "default" | "do" | "else" | "enum" | "extends" | "false" | "finally" | "for" | "goto" | "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "new" | "null" | "package" | "return" | "super" | "switch" | "this" | "throw" | "throws" | "trait" | "true" | "try" | "var" | "while" | "call" => true,
+        _ => false,
+    }
+}
+
+/// Si la palabra `k` se usa como nombre suelto: ni va después de un punto ni es la llave de
+/// `nombre: valor`.
+priv fn is_bare_name(s: Source, k: u64) -> bool {
+    dot_before(s, k).is_none() && !is_map_key(s, k)
+}
+
+/// Comprueba que `new_name` sirva para renombrar `target` y que no choque con nada.
+pub fn check_rename(index: Index, target: Target, new_name: str, files: Vec<ScopeFile>) fails { Refused } {
+    if target.kind is .Step {
+        fail Refused { reason: "los pasos de Jenkins no se renombran" }
+    }
+    if target.name == "call" {
+        fail Refused { reason: "`call` es lo que se ejecuta al escribir el nombre del archivo; no se renombra" }
+    }
+    if !is_identifier(new_name) || is_reserved(new_name) {
+        fail Refused { reason: "`$new_name` no sirve como nombre" }
+    }
+    if target.kind is .Var {
+        if index.find(new_name).is_some() {
+            fail Refused { reason: "ya existe vars/$new_name.groovy" }
+        }
+        if step_named(new_name, []).is_some() {
+            fail Refused { reason: "`$new_name` es un paso de Jenkins y quedaría tapado" }
+        }
+    }
+    if target.kind is .Function {
+        for file in index.vars {
+            if file.path != target.path { continue }
+            for f in file.functions {
+                if f.name == new_name { fail Refused { reason: "`$new_name` ya existe en vars/${file.name}.groovy" } }
+            }
+        }
+    }
+    if target.kind is .Class || target.kind is .Member {
+        for file in index.sources {
+            for class in file.classes {
+                if target.kind is .Class && class.name == new_name {
+                    fail Refused { reason: "ya hay una clase `$new_name`" }
+                }
+                if target.kind is .Member && file.path == target.path {
+                    for member in class.members {
+                        if member.name == new_name { fail Refused { reason: "`${class.name}` ya tiene `$new_name`" } }
+                    }
+                }
+            }
+        }
+    }
+    if target.kind is .Local {
+        for file in files {
+            if file.path != target.path { continue }
+            let s: Source = Source.new(file.text)
+            for k in 0u64..s.count() {
+                if s.is_kind(k, .Word) && s.is(k, new_name) && is_bare_name(s, k) {
+                    fail Refused { reason: "`$new_name` ya se usa en este archivo" }
+                }
+            }
+        }
+    }
+}
+
+/// Ningún archivo que mencione el nombre puede tener errores de sintaxis: podría quedarse algo
+/// sin cambiar.
+pub fn check_files_healthy(target: Target, files: Vec<ScopeFile>) fails { Refused } {
+    for file in files {
+        if target.kind is .Local && file.path != target.path { continue }
+        if !file.text.contains(target.name) { continue }
+        if !lex(file.text).problems.is_empty() {
+            fail Refused { reason: "${file.path} tiene errores de sintaxis; corrígelos antes de renombrar" }
+        }
+    }
+}
+
+/// El nombre nuevo del archivo cuando lo que se renombra le da nombre: `vars/x.groovy` o la
+/// clase `X` en `X.groovy`.
+pub fn renamed_path(target: Target, new_name: str) -> Option<str> {
+    if !(target.kind is .Var) && !(target.kind is .Class) { return .None }
+    let suffix: str = "/${target.name}.groovy"
+    if !target.path.ends_with(suffix) { return .None }
+    .Some("${target.path[0..target.path.len() - suffix.len()]}/$new_name.groovy")
+}
+
+/// Carpetas sin código propio. `build` y `target` son salida de compilación, salvo dentro de
+/// `src/` o `vars/`, donde son nombres de paquete.
+priv fn is_skipped_folder(parent: str, name: str) -> bool {
+    if name.starts_with(".") || name == "node_modules" { return true }
+    let inside: str = "$parent/"
+    (name == "target" || name == "build") && !inside.contains("/src/") && !inside.contains("/vars/")
+}
+
+priv fn is_groovy_file(name: str) -> bool {
+    name.ends_with(".groovy") || name.ends_with(".jenkinsfile") || name.starts_with("Jenkinsfile")
+}
+
+priv const MAX_FILES: u64 = 5_000
+
+/// Los archivos donde buscar. `problem` dice por qué no se puede asegurar que estén todos.
+pub struct Scope {
+    pub files: Vec<ScopeFile>,
+    pub problem: str,
+}
+
+priv fn mentions(bytes: Vec<u8>, name: str) -> bool {
+    if name.is_empty() || bytes.len() < name.len() { return false }
+    for at in 0u64..(bytes.len() - name.len() + 1u64) {
+        let same: bool = true
+        for i in 0u64..name.len() {
+            if bytes[at + i] != name.byte(i) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Los archivos de Groovy y Jenkins bajo las carpetas `folders`, más los abiertos en el editor,
+/// cuyo texto gana. `name` es lo que se busca.
+pub fn scope_files(folders: Vec<str>, open: Map<str, str>, name: str) -> Scope needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let pending: Vec<str> = []
+    let problem: str = ""
+    for folder in folders {
+        pending.push(folder.clone())
+        // Por si son enlaces simbólicos, que al recorrer la carpeta no se siguen.
+        for inner in ["vars", "src"] {
+            let path: str = std.path.join(folder, inner)
+            if std.sys.Fs.exists(path) ?? false { pending.push(path) }
+        }
+    }
+    let seen: Set<str> = Set.new<str>()
+    let visited: u64 = 0
+    while !pending.is_empty() {
+        if visited >= MAX_FILES || paths.len() >= MAX_FILES {
+            problem = "hay demasiados archivos en las carpetas abiertas; no puedo asegurar que estén todos"
+            break
+        }
+        let dir: str = try { pending.pop()? } catch { NotFound { .. } => break }
+        visited += 1
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                problem = "no pude abrir la carpeta $dir"
+                continue
+            },
+        }
+        for entry in entries {
+            let path: str = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                if !is_skipped_folder(dir, entry.name) { pending.push(path) }
+            } else if is_groovy_file(entry.name) && seen.insert(path.clone()) {
+                paths.push(path)
+            }
+        }
+    }
+    for path in open.keys_view() {
+        if seen.insert(path.clone()) { paths.push(path.clone()) }
+    }
+    paths.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    let files: Vec<ScopeFile> = []
+    for path in paths {
+        let text: str = match open.lookup(path) {
+            .Some(edited) => edited,
+            .None => try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.Malformed { .. } => {
+                    if mentions(std.sys.Fs.read(path) ?? [], name) { problem = "$path no es UTF-8 y menciona `$name`" }
+                    ""
+                },
+                std.sys.IoError { .. } => {
+                    problem = "no pude leer $path"
+                    ""
+                },
+            },
+        }
+        files.push(ScopeFile { path: path.clone(), text })
+    }
+    Scope { files, problem }
+}

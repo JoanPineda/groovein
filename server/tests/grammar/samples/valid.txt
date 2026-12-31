@@ -1,0 +1,649 @@
+=== D01 declarative basic (agent any, stages, steps, echo)
+pipeline {
+    agent any
+    stages {
+        stage('Build') {
+            steps {
+                echo 'hello'
+                sh 'make build'
+            }
+        }
+    }
+}
+=== D02 agent docker/label blocks
+pipeline {
+    agent {
+        docker {
+            image 'maven:3.9'
+            args '-v /root/.m2:/root/.m2'
+        }
+    }
+    stages {
+        stage('T') {
+            agent { label 'linux && docker' }
+            steps { sh 'mvn -v' }
+        }
+    }
+}
+=== D03 environment with credentials()
+pipeline {
+    agent any
+    environment {
+        CI = 'true'
+        TOKEN = credentials('api-token')
+        IMAGE = "registry.local/app:${env.BUILD_NUMBER}"
+    }
+    stages { stage('x') { steps { echo "${env.IMAGE}" } } }
+}
+=== D04 options block
+pipeline {
+    agent any
+    options {
+        timeout(time: 1, unit: 'HOURS')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timestamps()
+    }
+    stages { stage('x') { steps { echo 'x' } } }
+}
+=== D05 parameters block
+pipeline {
+    agent any
+    parameters {
+        string(name: 'VERSION', defaultValue: '1.0', description: 'Version')
+        booleanParam(name: 'DEPLOY', defaultValue: false, description: '')
+        choice(name: 'ENV', choices: ['dev', 'prod'], description: 'Target')
+    }
+    stages { stage('x') { steps { echo params.VERSION } } }
+}
+=== D06 triggers + tools
+pipeline {
+    agent any
+    triggers {
+        cron('H 4 * * 1-5')
+        pollSCM('H/5 * * * *')
+    }
+    tools {
+        maven 'Maven 3.9'
+        jdk 'jdk17'
+    }
+    stages { stage('x') { steps { sh 'mvn package' } } }
+}
+=== D07 when (branch, expression, allOf, not)
+pipeline {
+    agent any
+    stages {
+        stage('Deploy') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                    expression { return params.DEPLOY }
+                    environment name: 'CI', value: 'true'
+                }
+            }
+            steps { echo 'deploy' }
+        }
+    }
+}
+=== D08 post block
+pipeline {
+    agent any
+    stages { stage('x') { steps { echo 'x' } } }
+    post {
+        always { junit '**/target/*.xml' }
+        success { echo 'ok' }
+        failure {
+            mail to: 'a@b.c', subject: "Failed: ${currentBuild.fullDisplayName}", body: 'see log'
+        }
+    }
+}
+=== D09 parallel stages
+pipeline {
+    agent any
+    stages {
+        stage('All') {
+            failFast true
+            parallel {
+                stage('A') { steps { sh './a.sh' } }
+                stage('B') { steps { sh './b.sh' } }
+            }
+        }
+    }
+}
+=== D10 matrix
+pipeline {
+    agent none
+    stages {
+        stage('M') {
+            matrix {
+                axes {
+                    axis {
+                        name 'PLATFORM'
+                        values 'linux', 'mac', 'windows'
+                    }
+                }
+                excludes {
+                    exclude {
+                        axis { name 'PLATFORM'; values 'mac' }
+                    }
+                }
+                stages { stage('B') { steps { echo "on ${PLATFORM}" } } }
+            }
+        }
+    }
+}
+=== D11 input directive
+pipeline {
+    agent any
+    stages {
+        stage('Go') {
+            input {
+                message 'Continue?'
+                ok 'Yes'
+                submitter 'alice,bob'
+                parameters { string(name: 'WHO', defaultValue: 'x', description: 'who') }
+            }
+            steps { echo "${WHO}" }
+        }
+    }
+}
+=== D12 script block inside steps
+pipeline {
+    agent any
+    stages {
+        stage('S') {
+            steps {
+                script {
+                    def v = sh(script: 'git describe', returnStdout: true).trim()
+                    if (v.startsWith('v')) {
+                        env.VERSION = v
+                    } else {
+                        error 'no tag'
+                    }
+                }
+            }
+        }
+    }
+}
+=== D13 @Library('x') _ before pipeline
+@Library('shared-lib') _
+
+pipeline {
+    agent any
+    stages { stage('x') { steps { myStep() } } }
+}
+=== D14 @Library list + import before pipeline
+@Library(['shared@main', 'other']) _
+import org.acme.Utils
+
+pipeline {
+    agent any
+    stages { stage('x') { steps { echo 'x' } } }
+}
+=== D15 library step before pipeline
+library 'shared@main'
+
+pipeline {
+    agent any
+    stages { stage('x') { steps { echo 'x' } } }
+}
+=== D16 def variable before pipeline
+def image = 'app'
+
+pipeline {
+    agent any
+    stages { stage('x') { steps { echo image } } }
+}
+=== D17 function definition after pipeline {}
+pipeline {
+    agent any
+    stages { stage('x') { steps { helper('a') } } }
+}
+
+def helper(String name) {
+    echo "hi ${name}"
+}
+=== D18 function definition before pipeline {}
+def helper(String name) {
+    echo "hi ${name}"
+}
+
+pipeline {
+    agent any
+    stages { stage('x') { steps { helper('a') } } }
+}
+=== D19 pipeline {} inside a vars call()
+def call(Map cfg = [:]) {
+    pipeline {
+        agent any
+        stages { stage('x') { steps { echo cfg.name } } }
+    }
+}
+=== S01 scripted node/stage
+node('linux') {
+    stage('Checkout') {
+        checkout scm
+    }
+    stage('Build') {
+        sh 'make'
+    }
+}
+=== S02 scripted node without label, try/finally
+node {
+    try {
+        stage('T') { sh 'make test' }
+    } finally {
+        cleanWs()
+    }
+}
+=== S03 sh single quoted
+sh 'ls -la'
+=== S04 sh(script:, returnStdout:).trim()
+def out = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+=== S05 multi-line GString sh
+sh """
+    set -e
+    docker build -t ${image}:${tag} .
+    echo "done \$HOME"
+"""
+=== S06 withCredentials usernamePassword
+withCredentials([usernamePassword(credentialsId: 'x', usernameVariable: 'U', passwordVariable: 'P')]) {
+    sh 'login -u $U -p $P'
+}
+=== S07 checkout with map
+checkout([$class: 'GitSCM', branches: [[name: '*/main']], userRemoteConfigs: [[url: 'https://x/y.git']]])
+=== S08 build job with parameters
+build job: 'deploy', wait: false, parameters: [string(name: 'V', value: version), booleanParam(name: 'D', value: true)]
+=== S09 parallel with map of closures
+parallel(
+    unit: { sh 'make unit' },
+    lint: { sh 'make lint' }
+)
+=== S10 parallel without parentheses, closures
+parallel a: { echo 'a' }, b: { echo 'b' }
+=== S11 dir/withEnv/timeout nesting
+timeout(time: 5, unit: 'MINUTES') {
+    dir('sub') {
+        withEnv(["PATH+X=${tool 'node'}/bin", 'A=b']) {
+            sh 'npm ci'
+        }
+    }
+}
+=== S12 env and currentBuild assignment
+env.FOO = 'bar'
+currentBuild.result = 'FAILURE'
+currentBuild.description = "v${env.FOO}"
+=== S13 juxt call with GString, method call and dotted args
+echo "x ${params.A}"
+echo foo.bar()
+echo params.NAME
+echo 'a' + b
+=== S14 step with call argument and new
+archiveArtifacts artifacts: 'dist/**', fingerprint: true
+error "bad ${x}"
+throw new IllegalStateException('nope')
+=== S15 one-line closure with return
+def f = { return 1 }
+def g = { x -> return x + 1 }
+=== V01 def call(Map args = [:])
+def call(Map args = [:]) {
+    echo args.name
+}
+=== V02 def call(String a, int b = 2)
+def call(String a, int b = 2) {
+    echo "${a} ${b}"
+}
+=== V03 void return
+void call(String msg) {
+    echo msg
+}
+=== V04 typed return String / boolean
+String version(String base) {
+    return "${base}-1"
+}
+boolean isMain() {
+    return env.BRANCH_NAME == 'main'
+}
+=== V05 generic return type
+List<String> names(Map<String, Object> m) {
+    return m.keySet() as List
+}
+=== V06 untyped parameters
+def call(name, count = 1) {
+    echo name
+}
+=== V07 Closure body, body()
+def call(Closure body) {
+    node('x') {
+        body()
+    }
+}
+=== V08 body.resolveStrategy / delegate
+def call(body) {
+    def config = [:]
+    body.resolveStrategy = Closure.DELEGATE_FIRST
+    body.delegate = config
+    body()
+}
+=== V09 @Field static final
+import groovy.transform.Field
+
+@Field static final String REGISTRY = 'r.local'
+@Field Map cache = [:]
+@Field def counter = 0
+=== V10 return this at end of script
+def hello() {
+    echo 'x'
+}
+return this
+=== V11 @NonCPS function
+@NonCPS
+def parse(String text) {
+    new groovy.json.JsonSlurperClassic().parseText(text)
+}
+=== V12 @Grab
+@Grab('org.yaml:snakeyaml:2.2')
+import org.yaml.snakeyaml.Yaml
+def y = new Yaml()
+=== V13 private / static / modifiers on script method
+private String slug(String s) { s.toLowerCase() }
+static int twice(int x) { return x * 2 }
+=== V14 shebang + doc comment + call
+#!/usr/bin/env groovy
+
+/**
+ * Deploys an app.
+ *
+ * @param env target environment
+ * @param dry when true, only print
+ * @return the url
+ */
+def call(String env, boolean dry = false) {
+    return "https://${env}"
+}
+=== V15 varargs parameter
+def call(String... names) {
+    names.each { echo it }
+}
+=== V16 multi-line parameter list
+def call(
+    String name,
+    Map opts = [retries: 3, tags: ['a', 'b']]
+) {
+    echo name
+}
+=== C01 class with package and imports
+package org.acme
+
+import java.util.regex.Pattern
+import static java.lang.Math.max
+import org.acme.util.*
+
+class Utils {
+    String name
+}
+=== C02 class implements Serializable
+class Utils implements Serializable {
+    def steps
+}
+=== C03 class extends
+class Child extends Base {
+    int x = 1
+}
+=== C04 class extends + implements two
+class Child extends Base implements Serializable, Runnable {
+    void run() { }
+}
+=== C05 constructor
+class Utils {
+    def steps
+    Utils(steps) {
+        this.steps = steps
+    }
+}
+=== C06 constructor typed + methods
+class Git {
+    private final Script script
+    Git(Script script, String url = 'x') {
+        this.script = script
+    }
+    String head() {
+        return script.sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+    }
+}
+=== C07 static methods and constants
+class K {
+    static final int MAX = 3
+    private static final String PREFIX = 'p-'
+    static String tag(String x) { return PREFIX + x }
+}
+=== C08 generic class and method
+class Box<T> {
+    T value
+    List<T> all = []
+    Map<String, List<Integer>> index = [:]
+    T get() { return value }
+}
+=== C09 enum simple
+enum Color { RED, GREEN, BLUE }
+=== C10 enum with constructor
+enum Env {
+    DEV('dev'), PROD('prod')
+    final String id
+    Env(String id) { this.id = id }
+}
+=== C11 trait
+trait Loud {
+    String shout(String s) { s.toUpperCase() }
+}
+=== C12 interface
+interface Notifier {
+    void send(String msg)
+    String name()
+}
+=== C13 annotated class / nested class
+@Canonical
+class A {
+    static class B {
+        int z
+    }
+}
+=== C14 method without type but with modifier
+class A {
+    static main(args) { println args }
+    @Override
+    String toString() { "A" }
+}
+=== C15 throws clause
+class A {
+    void run() throws IOException {
+        go()
+    }
+}
+=== C16 class with properties, closures as fields
+class Cfg implements Serializable {
+    String name = 'x'
+    List<String> tags = ['a']
+    def onDone = { r -> println r }
+    boolean dry
+}
+=== C17 super() call and this.x
+class B extends A {
+    B(String n) {
+        super(n)
+        this.n = n
+    }
+}
+=== L01 try with two catches and finally
+try {
+    go()
+} catch (IOException e) {
+    echo e.message
+} catch (Exception e) {
+    throw e
+} finally {
+    done()
+}
+=== L02 multi-catch
+try {
+    go()
+} catch (IOException | IllegalStateException e) {
+    echo 'x'
+}
+=== L03 untyped catch
+try {
+    go()
+} catch (e) {
+    echo 'x'
+}
+=== L04 switch
+switch (x) {
+    case 'a':
+        echo 'a'
+        break
+    case ['b', 'c']:
+        echo 'bc'
+        break
+    case ~/v\d+/:
+    case 1..3:
+        return 5
+    default:
+        echo 'none'
+}
+=== L05 regex slashy with ==~
+def ok = tag ==~ /^v\d+\.\d+$/
+if (branch =~ /release\/.*/) { echo 'r' }
+=== L06 spread *. and spread list/map
+def n = users*.name
+def l = [*a, *b]
+def m = [*: base, x: 1]
+=== L07 safe navigation ?.
+def n = a?.b?.c()
+=== L08 elvis
+def n = params.X ?: 'default'
+=== L09 ternary
+def n = a > 1 ? 'x' : "y"
+=== L10 ranges
+for (i in 0..<3) { echo "${i}" }
+(1..5).each { echo "${it}" }
+def s = text[0..-2]
+=== L11 cast (String) x
+def s = (String) x
+def i = (int) y
+=== L12 x as Map
+def m = x as Map
+def l = [1, 2] as String[]
+=== L13 new Foo(a), named args, generics
+def f = new Foo(a)
+def g = new Foo(name: 'x', n: 1)
+def h = new ArrayList<String>()
+def d = new HashMap<>()
+=== L14 method chain across lines
+def r = items
+    .findAll { it.ok }
+    .collect { it.name }
+    .join(',')
+=== L15 command chain
+take 2 from list
+please show the square_root of 100
+=== L16 def (a, b) = x
+def (a, b) = [1, 2]
+def (String c, int d) = x
+=== L17 triple double quotes with quotes and dollars
+def s = """{"a": "${x}", "b": "$y", "c": "it's \"ok\""}"""
+=== L18 triple single quotes with quotes and dollars
+def s = '''echo "$HOME" 'x' && awk '{print $1}' '''
+=== L19 assert
+assert x == 1
+assert y : 'message'
+=== L20 in
+if (x in ['a', 'b']) { echo 'x' }
+=== L21 instanceof
+if (x instanceof Map && !(y instanceof List)) { echo 'm' }
+=== L22 for loops
+for (int i = 0; i < 10; i++) { echo "${i}" }
+for (String s : names) { echo s }
+for (def s in names) { echo s }
+for (s in names) { echo s }
+=== L23 while / break / continue
+while (true) {
+    if (x) break
+    if (y) { continue }
+    x += 1
+}
+=== L24 closures: it, params, typed params, empty arrow
+list.each { println it }
+map.each { k, v -> println "${k}=${v}" }
+def c = { String a, int b = 2 -> a * b }
+def e = { -> 1 }
+=== L25 index and map write
+m['k'] = 1
+m.a.b << 'x'
+m["${k}"] = [a: 1, 'b-c': 2, (k): 3]
+=== L26 if / else if / else without braces
+if (a) foo()
+else if (b) bar()
+else baz()
+=== L27 semicolons and several statements in a line
+def a = 1; def b = 2; echo "${a + b}"
+=== L28 method reference .& and .class
+def f = this.&helper
+def k = String.class
+def z = foo.getClass().name
+=== L29 dynamic method name
+steps."${name}"('x')
+this."$name" = 1
+=== L30 array types and byte[]
+String[] parts = line.split(',')
+byte[] raw = text.bytes
+def p = parts[0]
+=== L31 multi-line boolean and string concat
+def ok = a &&
+    b ||
+    c
+def s = 'a' +
+    'b'
+=== L32 dollar slashy
+def s = $/path/$x/y/$
+=== L33 multi assignment declared type without def
+String a, b
+int c = 1, d = 2
+=== L34 closure call variants
+foo { }
+foo(1) { echo 'x' }
+foo.bar { it }
+foo({ 1 }, 2)
+({ 3 })()
+=== L35 not-equal, spaceship, power, shift, bit ops
+def a = b <=> c
+def d = 2 ** 3
+def e = 1 << 4 | 2 & ~1
+def f = a != b && a !== c
+=== L36 command call with list / map literal argument
+echo([1, 2])
+properties([parameters([string(name: 'A')]), pipelineTriggers([])])
+stash name: 'x', includes: '**/*'
+=== L37 numbers
+def a = 1_000
+def b = 1.5
+def c = 10L
+def d = 0xFF
+def e = 1.5e10
+=== L38 comments everywhere
+/* block */
+def a = 1 // trailing
+// line
+foo(a /* inline */, 2)
+/** one line doc */
+def b() { }
+=== L39 static import call, FQCN new
+def d = new java.text.SimpleDateFormat('yyyy').format(new Date())
+java.util.List x = []
+=== L40 bare return in the middle
+def f(x) {
+    if (!x) {
+        return
+    }
+    echo x
+}

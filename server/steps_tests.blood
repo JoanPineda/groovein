@@ -1,0 +1,123 @@
+/// Pasos de Jenkins, secciones declarativas y `env.`, `params.` y `currentBuild.`, con mensajes
+/// LSP.
+namespace groovein
+
+/// Las etiquetas que salen en `marked`, con la librería `tests/acme`.
+fn offered(mut server: Server, parser: Parser, marked: str) -> Vec<str> needs { std.sys.Fs, Native } fails { NotFound, std.json.Bad } {
+    let found: Vec<str> = []
+    for item in complete_at(mut server, parser, "file:///nada/Jenkinsfile", marked)? {
+        found.push(item.label.clone())
+    }
+    found
+}
+
+/// Cada caso: texto, etiquetas que deben salir y una que no (vacía si da igual).
+fn check_offers(cases: Vec<str>) -> Vec<str> needs { std.sys.Fs, Native } fails { NotFound, std.json.Bad, ParseFailed } {
+    let parser = Parser.new()?
+    defer parser.close()
+    let server = Server.new()
+    let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"initializationOptions\":{\"libraryPaths\":[\"tests/acme\"]},\"capabilities\":{}}}")
+    let wrong: Vec<str> = []
+    for i in 0u64..cases.len() / 3u64 {
+        let text: str = cases[i * 3u64]
+        let got: Vec<str> = offered(mut server, parser, text)?
+        let shown: str = std.text.join(got, " ")
+        for want in cases[i * 3u64 + 1u64].split(" ") {
+            if !want.is_empty() && !got.contains(want.clone()) { wrong.push("$text: falta $want en [$shown]") }
+        }
+        let banned: str = cases[i * 3u64 + 2u64]
+        if !banned.is_empty() && got.contains(banned) { wrong.push("$text: sobra $banned") }
+    }
+    wrong
+}
+
+test "en un bloque de código salen los pasos y los vars" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_offers([
+            "node {\n    ¦\n}\n", "sh echo stage node withEnv withCredentials dir timeout retry readJSON podTemplate deployApp log", "agent",
+            "pipeline {\n  stages {\n    stage('a') {\n      steps {\n        ¦\n", "sh script deployApp", "agent",
+            "pipeline {\n  agent any\n  post {\n    failure {\n      ¦\n", "sh notifyTeam", "always",
+            "pipeline {\n  stages {\n    stage('a') {\n      steps {\n        script {\n          ¦\n", "sh log", "agent",
+            "steps.¦\n", "sh echo log", "",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "las secciones del pipeline declarativo según dónde se esté" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_offers([
+            "pipeline {\n  ¦\n}\n", "agent stages environment options parameters post", "sh",
+            "pipeline {\n  stages {\n    ¦\n", "stage", "sh",
+            "pipeline {\n  stages {\n    stage('a') {\n      ¦\n", "steps when agent post", "sh",
+            "pipeline {\n  post {\n    ¦\n", "always success failure", "sh",
+            "pipeline {\n  stages {\n    stage('a') {\n      when {\n        ¦\n", "branch expression", "sh",
+            "pipeline {\n  agent {\n    ¦\n", "label docker kubernetes", "sh",
+            "pipeline {\n  options {\n    ¦\n", "timeout retry timestamps", "sh",
+            "pipeline {\n  parameters {\n    ¦\n", "string choice booleanParam", "sh",
+            "pipeline {\n  environment {\n    ¦\n", "", "sh",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "los argumentos con nombre de cada paso y las credenciales" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_offers([
+            "sh(¦\n", "script returnStdout returnStatus encoding label", "sh",
+            "sh(script: 'ls', ¦)\n", "returnStdout returnStatus", "script",
+            "timeout(¦\n", "time unit activity", "",
+            "retry(¦\n", "count conditions", "",
+            "readJSON ¦\n", "sh", "",
+            "readJSON(¦\n", "file text returnPojo", "",
+            "podTemplate(¦\n", "label yaml containers inheritFrom", "",
+            "podTemplate(containers: [containerTemplate(¦\n", "name image command", "",
+            "withCredentials([¦\n", "string file usernamePassword sshUserPrivateKey", "sh",
+            "withCredentials([usernamePassword(credentialsId: 'x', ¦\n", "usernameVariable passwordVariable", "credentialsId",
+            "withCredentials([string(¦\n", "credentialsId variable", "",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "env, params y currentBuild" {
+    provide { Native, std.sys.Host } {
+        let declared: str = "pipeline {\n  parameters {\n    string(name: 'TARGET', defaultValue: 'dev')\n  }\n  environment {\n    APP = 'catalogo'\n  }\n  stages {\n    stage('a') {\n      steps {\n        script {\n          env.VERSION = '1'\n          withEnv(['NEXT=2']) {\n            "
+        let wrong = check_offers([
+            "${declared}echo env.¦\n", "APP VERSION NEXT BUILD_NUMBER", "TARGET",
+            "${declared}echo params.¦\n", "TARGET", "APP",
+            "${declared}echo \"$${currentBuild.¦}\"\n", "result currentResult number", "",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "los pasos tienen firma y ayuda, y un vars con su nombre los sustituye" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/vars")?
+        std.sys.write_text("/repo/vars/echo.groovy", "def call(String texto, int veces) { }\n")?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///repo\",\"capabilities\":{}}}")
+        let items = complete_at(mut server, parser, "file:///repo/Jenkinsfile", "¦")?
+        let echoes: Vec<str> = []
+        for item in items {
+            if item.label == "echo" { echoes.push(item.detail.clone()) }
+        }
+        assert echoes == ["echo(String texto, int veces)"]
+
+        let item: str = std.json.encode<DocumentItem>(DocumentItem { uri: "file:///repo/Jenkinsfile", version: 1, text: "sh 'ls'\necho 'x'\n" })
+        let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$item}}")
+        let first_line: str = hover_request(0u32)
+        let shown = server.handle(parser, first_line)
+        assert shown[0].contains("sh(String script, boolean returnStdout")
+        let second_line: str = hover_request(1u32)
+        let replaced = server.handle(parser, second_line)
+        assert replaced[0].contains("echo(String texto, int veces)")
+    }
+}
+
+fn hover_request(line: u32) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///repo/Jenkinsfile\"},\"position\":{\"line\":$line,\"character\":1}}}"
+}

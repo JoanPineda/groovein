@@ -1,0 +1,178 @@
+namespace groovein
+
+/// Un mensaje saliente, para revisarlo.
+@derive(std.Json)
+struct Outgoing {
+    @std.Json(raw: true, omit_empty: true) pub id: str,
+    @std.Json(omit_empty: true) pub method: str = "",
+    @std.Json(raw: true, omit_empty: true) pub params: str,
+    @std.Json(raw: true, omit_empty: true) pub result: str,
+    @std.Json(raw: true, omit_empty: true) pub error: str,
+}
+
+const INITIALIZE: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+
+const URI: str = "file:///nada/vars/log.groovy"
+
+fn opened(text: str) -> str {
+    let item: str = std.json.encode<DocumentItem>(DocumentItem { uri: URI.clone(), version: 1, text: text.clone() })
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$item}}"
+}
+
+fn changed(version: i64, text: str) -> str {
+    let change: str = std.json.encode<ContentChange>(ContentChange { text: text.clone() })
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$URI\",\"version\":$version},\"contentChanges\":[$change]}}"
+}
+
+fn diagnostics_in(replies: Vec<str>) -> PublishDiagnostics fails { std.json.Bad } {
+    assert replies.len() == 1
+    let out: Outgoing = std.json.decode<Outgoing>(replies[0])?
+    assert out.method == "textDocument/publishDiagnostics"
+    std.json.decode<PublishDiagnostics>(out.params)?
+}
+
+fn initialize(mut server: Server, parser: Parser) needs { std.sys.Fs, Native } {
+    let replies = server.handle(parser, INITIALIZE)
+    assert replies.len() == 1
+    assert replies[0].contains("\"textDocumentSync\"")
+}
+
+test "antes de initialize las peticiones fallan y las notificaciones se ignoran" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let replies = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}")
+        assert replies.len() == 1
+        assert replies[0].contains("-32002")
+        assert server.handle(parser, opened("x")).is_empty()
+    }
+}
+
+test "abrir un archivo sano publica una lista vacía" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        initialize(mut server, parser)
+        let published = diagnostics_in(server.handle(parser, opened("def info(String m) {\n    echo \"info: $${m}\"\n}\n")))?
+        assert published.uri == URI
+        assert published.version == .Some(1)
+        assert published.diagnostics.is_empty()
+    }
+}
+
+test "una cadena sin cerrar se marca, y al corregirla se limpia" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        initialize(mut server, parser)
+        let bad = diagnostics_in(server.handle(parser, opened("def a() {\n    echo 'hola\n}\n")))?
+        assert bad.diagnostics.len() == 1
+        assert bad.diagnostics[0].range.start.line == 1u32
+        assert bad.diagnostics[0].range.start.character == 9u32
+        assert bad.diagnostics[0].message.contains("cadena sin cerrar")
+
+        let good = diagnostics_in(server.handle(parser, changed(2, "def a() {\n    echo 'hola'\n}\n")))?
+        assert good.version == .Some(2)
+        assert good.diagnostics.is_empty()
+    }
+}
+
+test "las columnas cuentan en UTF-16" {
+    // El cohete ocupa dos unidades UTF-16 y cuatro bytes.
+    let marks = check_text("x = '🚀' + (1\n")
+    assert marks.len() == 1
+    assert marks[0].range.start.character == 11u32
+}
+
+test "llaves, comentarios y cierres de más" {
+    assert check_text("stage('a') {\n  steps {\n    sh 'x'\n  }\n").len() == 1
+    assert check_text("/* sin fin\ndef a() {}\n").len() == 1
+    assert check_text("def a() { } }\n").len() == 1
+    assert check_text("sh \"make $${x\"\n").len() >= 1
+}
+
+test "cerrar un archivo borra sus marcas" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        initialize(mut server, parser)
+        let _ = server.handle(parser, opened("("))
+        let published = diagnostics_in(server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"$URI\"}}}"))?
+        assert published.diagnostics.is_empty()
+    }
+}
+
+test "basura y métodos desconocidos no tumban el servidor" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        initialize(mut server, parser)
+        assert server.handle(parser, "esto no es json")[0].contains("-32700")
+        assert server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"no/existe\",\"params\":{}}")[0].contains("-32601")
+        assert server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{}}")[0].contains("-32602")
+        assert server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancelRequest\",\"params\":{\"id\":1}}").is_empty()
+        assert server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}").is_empty()
+        let replies = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{}}")
+        assert replies[0].contains("window/logMessage")
+    }
+}
+
+test "shutdown y exit salen con 0, y exit solo con 1" {
+    provide { Native, std.sys.MemFs } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        initialize(mut server, parser)
+        let replies = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+        assert replies[0] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
+        assert server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}").is_empty()
+        assert server.exit_code() == .Some(0u8)
+
+        let other = Server.new()
+        initialize(mut other, parser)
+        let _ = other.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        assert other.exit_code() == .Some(1u8)
+    }
+}
+
+test "mensajes pegados o partidos se separan bien" {
+    provide { std.sys.Stdio.Capture } {
+        let first: str = frame("{\"a\":\"ñ\"}")
+        let second: str = frame("{}")
+        let wire: str = "$first$second"
+        let reader = FrameReader.new()
+        std.sys.Stdio.Capture.feed_text(wire[0..10].clone())
+        assert reader.read()? == .None
+        std.sys.Stdio.Capture.feed_text(wire[10..wire.len()].clone())
+        assert reader.read()? == .Some("{\"a\":\"ñ\"}")
+        assert reader.read()? == .Some("{}")
+        assert reader.read()? == .None
+    }
+}
+
+test "un encabezado roto se rechaza" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("Content-Length: muchos\r\n\r\n{}")
+        let reader = FrameReader.new()
+        let got: Option<Option<str>> = try reader.read()
+        assert got == .None
+    }
+}
+
+test "el servidor completo, por la entrada y la salida estándar" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Native } {
+        std.sys.Stdio.Capture.feed_text(frame(INITIALIZE))
+        std.sys.Stdio.Capture.feed_text(frame(opened("x = [1, 2\n")))
+        std.sys.Stdio.Capture.feed_text(frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"))
+        std.sys.Stdio.Capture.feed_text(frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
+        assert serve()? == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("publishDiagnostics")
+        assert out.contains("'[' sin cerrar")
+    }
+}

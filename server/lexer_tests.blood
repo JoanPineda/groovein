@@ -1,0 +1,106 @@
+namespace groovein
+
+/// Los ejemplos válidos de un archivo `=== nombre` no deben producir ninguna marca.
+fn false_alarms(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    let name: str = ""
+    let code: str = ""
+    for line in std.sys.Fs.read_text(path)?.split("\n") {
+        if line.starts_with("=== ") {
+            for d in check_text(code) {
+                found.push("$name: ${d.message}")
+            }
+            name = line.clone()
+            code = ""
+        } else {
+            code.push(line)
+            code.push("\n")
+        }
+    }
+    for d in check_text(code) {
+        found.push("$name: ${d.message}")
+    }
+    found
+}
+
+test "ningún ejemplo válido produce una marca falsa" {
+    provide { std.sys.Host } {
+        let found = false_alarms("tests/grammar/samples/valid.txt")?
+        found.append_move(false_alarms("tests/grammar/samples/large.txt")?)
+        found.append_move(false_alarms("tests/grammar/samples/extra.txt")?)
+        for line in std.sys.Fs.read_text("tests/grammar/samples/iso.txt")?.split("\n") {
+            let code: str = line.replace("⏎", "\n")
+            for d in check_text(code) {
+                found.push("$line: ${d.message}")
+            }
+        }
+        let report: str = std.text.join(found, "\n")
+        assert report == ""
+    }
+}
+
+test "la librería de ejemplo está limpia, salvo el archivo roto" {
+    provide { std.sys.Host } {
+        for path in ["tests/acme/vars/buildImage.groovy", "tests/acme/vars/log.groovy","tests/acme/vars/deployApp.groovy", "tests/acme/vars/notifyTeam.groovy", "tests/acme/src/org/acme/ci/Version.groovy", "tests/acme/src/org/acme/ci/Docker.groovy", "tests/acme/Jenkinsfile", "tests/acme/ci/release.jenkinsfile"] {
+            let marks = check_text(std.sys.Fs.read_text(path)?)
+            assert marks.is_empty()
+        }
+        assert !check_text(std.sys.Fs.read_text("tests/acme/broken/Jenkinsfile")?).is_empty()
+    }
+}
+
+test "cortar un archivo en cualquier byte no truena" {
+    let src = "def a(x = 'é') {\n    sh \"\"\"make $${x.y} $$z 🚀\"\"\" // ñ\n    /* c */ y = x =~ /a\\/b/; z = $$/q/$$\n}\n"
+    let cuts: u64 = 0
+    for end in 0..=src.len() {
+        if src.is_char_boundary(end) {
+            let _ = check_text(src[0..end].clone())
+            cuts += 1
+        }
+    }
+    assert cuts > 80
+}
+
+test "anidamientos y repeticiones exagerados terminan" {
+    let deep: str = ""
+    for _ in 0..3000 {
+        deep.push("((((\"$${")
+    }
+    let _ = check_text(deep)
+    let mixed: str = ""
+    for _ in 0..3000 {
+        mixed.push("( ] /x ")
+    }
+    let _ = check_text(mixed)
+}
+
+/// Librerías públicas de Jenkins, si están descargadas. Solo se leen.
+test "código ajeno: las marcas quedan a la vista" {
+    provide { std.sys.Host } {
+        let files: u64 = 0
+        let marked: Vec<str> = []
+        if std.sys.Env.var("GROOVEIN_CORPUS") is .Some(root) {
+            let pending: Vec<str> = [root]
+            loop {
+                if pending.is_empty() {
+                    break
+                }
+                let dir: str = pending.pop()?
+                for entry in std.sys.Fs.list(dir)? {
+                    let path: str = std.path.join(dir, entry.name)
+                    if entry.kind is .Dir {
+                        pending.push(path)
+                    } else if path.ends_with(".groovy") || entry.name.starts_with("Jenkinsfile") {
+                        let text: str = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => continue, _ => ? }
+                        files += 1
+                        for d in check_text(text) {
+                            marked.push("$path:${d.range.start.line + 1u32}: ${d.message}")
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("corpus: $files archivos, ${marked.len()} marcas\n${std.text.join(marked, "\n")}")
+        assert marked.len() <= files
+    }
+}

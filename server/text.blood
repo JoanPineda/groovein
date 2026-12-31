@@ -1,0 +1,113 @@
+/// Conversión entre offsets en bytes (UTF-8) y posiciones LSP (línea y columna en UTF-16).
+namespace groovein
+
+/// Línea y columna, ambas desde cero. La columna cuenta unidades UTF-16.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Position {
+    pub line: u32,
+    pub character: u32,
+}
+
+/// Rango `[start, end)`.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+/// Offset en bytes donde empieza cada línea. Siempre hay al menos una.
+pub struct LineIndex {
+    pub starts: Vec<u64>,
+}
+
+/// Byte en `i`, o 0 si `i` queda fuera del texto.
+priv fn byte_or(t: str, i: u64) -> u8 {
+    if i < t.len() { t.byte(i) } else { 0 }
+}
+
+pub fn LineIndex.build(t: str) -> LineIndex {
+    let starts: Vec<u64> = [0]
+    let n: u64 = t.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = t.byte(i)
+        i += 1
+        if b == '\n' {
+            starts.push(i)
+        } else if b == '\r' {
+            if byte_or(t, i) == '\n' {
+                i += 1
+            }
+            starts.push(i)
+        }
+    }
+    LineIndex { starts }
+}
+
+/// Línea que contiene el offset `off`.
+pub fn LineIndex.line_of(x: LineIndex, off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = x.starts.len()
+    while lo + 1 < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if x.starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Fin de la línea, sin contar su salto.
+priv fn line_stop(x: LineIndex, t: str, line: u64) -> u64 {
+    let start: u64 = x.starts[line]
+    let end: u64 = if line + 1 < x.starts.len() { x.starts[line + 1] } else { t.len() }
+    while end > start && (t.byte(end - 1) == '\n' || t.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    end
+}
+
+pub fn LineIndex.position(x: LineIndex, t: str, off: u64) -> Position {
+    let line: u64 = x.line_of(off)
+    let stop: u64 = line_stop(x, t, line)
+    let limit: u64 = if off > stop { stop } else { off }
+    let p: u64 = x.starts[line]
+    let units: u64 = 0
+    while p < limit {
+        let step: u64 = std.text.scalar_len(t.byte(p))
+        if p + step > limit {
+            break
+        }
+        units += if step == 4u64 { 2u64 } else { 1u64 }
+        p += step
+    }
+    Position { line: line.to_u32(), character: units.to_u32() }
+}
+
+/// Offset de una posición. Lo que se salga del texto se recorta al final de la línea o del archivo.
+pub fn LineIndex.offset(x: LineIndex, t: str, at: Position) -> u64 {
+    let line: u64 = at.line.to_u64()
+    if line >= x.starts.len() {
+        return t.len()
+    }
+    let stop: u64 = line_stop(x, t, line)
+    let want: u64 = at.character.to_u64()
+    let p: u64 = x.starts[line]
+    let units: u64 = 0
+    while p < stop && units < want {
+        let step: u64 = std.text.scalar_len(t.byte(p))
+        let width: u64 = if step == 4u64 { 2u64 } else { 1u64 }
+        if p + step > stop || units + width > want {
+            break
+        }
+        units += width
+        p += step
+    }
+    p
+}
+
+pub fn LineIndex.range(x: LineIndex, t: str, lo: u64, hi: u64) -> Range {
+    Range { start: x.position(t, lo), end: x.position(t, hi) }
+}

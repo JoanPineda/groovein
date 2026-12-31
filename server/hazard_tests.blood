@@ -1,0 +1,242 @@
+/// Casos en los que renombrar podría dejar el código roto sin avisar. Cada prueba aplica el
+/// cambio y compara el archivo que queda, o exige que se niegue.
+namespace groovein
+
+const HZ_ROOT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///repo\",\"capabilities\":{\"workspace\":{\"workspaceEdit\":{\"resourceOperations\":[\"rename\"]}}}}}"
+
+const HZ_VER: str = "package org.acme\n\nclass Ver {\n    static Ver parse(String text) {\n        return new Ver()\n    }\n    Ver bump() {\n        return this\n    }\n}\n"
+
+const HZ_REL: str = "package org.acme\n\nclass Rel {\n    enum Level { MAJOR, MINOR }\n\n    int pick(Level level) {\n        switch (level) {\n            case Level.MAJOR:\n                return 1\n            case Level.MINOR:\n                return 2\n        }\n    }\n}\n"
+
+const HZ_NOTIFY: str = "def call(String text) {\n    echo text\n}\n"
+
+const HZ_LOG: str = "def info(String text) {\n    echo text\n}\n\ndef warn(String message) {\n    info(message)\n}\n"
+
+/// Escribe `files` (ruta, texto, ruta, texto…) bajo `/repo`, que siempre tiene `vars/`.
+fn hz_write(files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/repo/vars", "/repo/src/org/acme"] {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let i: u64 = 0
+    while i + 1u64 < files.len() {
+        std.sys.write_text("/repo/${files[i]}", files[i + 1u64])?
+        i += 2
+    }
+}
+
+/// Renombra lo que está bajo `¦` en `file` y devuelve la respuesta. `start` es el `initialize`.
+fn hz_rename(start: str, files: Vec<str>, file: str, marked: str, new_name: str) -> str needs { std.sys.Fs, Native } fails { std.sys.IoError, NotFound, ParseFailed } {
+    hz_write(files)?
+    let parser = Parser.new()?
+    defer parser.close()
+    let server = Server.new()
+    let _ = server.handle(parser, start)
+    request_at(mut server, parser, "/repo/$file", marked, "textDocument/rename", ",\"newName\":\"$new_name\"")?
+}
+
+/// El texto de `file` después de aplicarle la respuesta. Un error se devuelve tal cual.
+fn hz_applied(reply: str, file: str, original: str) -> str fails { std.json.Bad } {
+    if reply.contains("\"error\"") { return reply.clone() }
+    let text: str = original.clone()
+    let lines: LineIndex = LineIndex.build(original)
+    for change in std.json.decode<RenameReply>(reply)?.result.document_changes {
+        if change.text_document is .Some(document) {
+            if document.uri != "file:///repo/$file" { continue }
+            if change.edits is .Some(edits) {
+                let i: u64 = edits.len()
+                while i > 0 {
+                    i -= 1
+                    let lo: u64 = lines.offset(original, edits[i].range.start)
+                    let hi: u64 = lines.offset(original, edits[i].range.end)
+                    text = "${text[0..lo]}${edits[i].new_text}${text[hi..text.len()]}"
+                }
+            }
+        }
+    }
+    text
+}
+
+test "riesgo: una variable en las dos ramas de un ternario" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "node {\n    def version = '1'\n    def tag = params.release ? 'x' + version : version + '-SNAPSHOT'\n    def other = params.x ? version : 'none'\n    echo \"$$version $${version}\"\n}\n"
+        let reply = hz_rename(HZ_ROOT, [], "Jenkinsfile", main.replace("def version", "def vers¦ion"), "num")?
+        assert hz_applied(reply, "Jenkinsfile", main)? == main.replace("version", "num")
+    }
+}
+
+test "riesgo: métodos llamados sobre el resultado de otra llamada o en otra línea" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "import org.acme.Ver\n\nnode {\n    def a = Ver.parse('1').bump()\n    def b = new Ver().bump().bump()\n    def c = Ver\n        .parse('2')\n        .bump()\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["src/org/acme/Ver.groovy", HZ_VER], "Jenkinsfile", main.replace("('1').bump", "('1').bu¦mp"), "raise")?
+        assert hz_applied(reply, "Jenkinsfile", main)? == main.replace("bump", "raise")
+        assert hz_applied(reply, "src/org/acme/Ver.groovy", HZ_VER)? == HZ_VER.replace("bump", "raise")
+    }
+}
+
+test "riesgo: un receptor de tipo desconocido obliga a negarse" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "import org.acme.Ver\n\nnode {\n    def x = readJSON(file: 'a.json')\n    x.bump()\n    Ver.parse('1').bump()\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["src/org/acme/Ver.groovy", HZ_VER], "Jenkinsfile", main.replace("('1').bump", "('1').bu¦mp"), "raise")?
+        assert reply.contains("\"error\"")
+        assert reply.contains("Jenkinsfile:5")
+    }
+}
+
+test "riesgo: constantes de enum en case y con el nombre de la clase delante" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "import org.acme.Rel\n\nnode {\n    new Rel().pick(Rel.Level.MAJOR)\n}\n"
+        let files: Vec<str> = ["src/org/acme/Rel.groovy", HZ_REL]
+        let constant = hz_rename(HZ_ROOT, files, "Jenkinsfile", main.replace("MAJOR", "MAJ¦OR"), "BIG")?
+        assert hz_applied(constant, "Jenkinsfile", main)? == main.replace("MAJOR", "BIG")
+        assert hz_applied(constant, "src/org/acme/Rel.groovy", HZ_REL)? == HZ_REL.replace("MAJOR", "BIG")
+
+        let nested = hz_rename(HZ_ROOT, files, "Jenkinsfile", main.replace("Level", "Lev¦el"), "Kind")?
+        assert hz_applied(nested, "Jenkinsfile", main)? == main.replace("Level", "Kind")
+        assert hz_applied(nested, "src/org/acme/Rel.groovy", HZ_REL)? == HZ_REL.replace("Level", "Kind")
+    }
+}
+
+test "riesgo: el operador *. no es un nombre suelto" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "node {\n    def name = 'x'\n    def all = items*.name\n    echo name\n}\n"
+        let reply = hz_rename(HZ_ROOT, [], "Jenkinsfile", main.replace("def name", "def na¦me"), "title")?
+        assert hz_applied(reply, "Jenkinsfile", main)? == "node {\n    def title = 'x'\n    def all = items*.name\n    echo title\n}\n"
+    }
+}
+
+test "riesgo: un vars llamado a través de un objeto que no se sabe qué es" {
+    provide { Native, std.sys.MemFs } {
+        let tool: str = "package org.acme\n\nclass Tool {\n    def ctx\n    void go() {\n        ctx.notify('a')\n    }\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["vars/notify.groovy", HZ_NOTIFY, "src/org/acme/Tool.groovy", tool], "Jenkinsfile", "noti¦fy('x')\n", "tell")?
+        assert reply.contains("\"error\"")
+        assert reply.contains("Tool.groovy:6")
+    }
+}
+
+test "riesgo: el nombre nuevo ya es una variable donde se usa lo renombrado" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "node {\n    def send = 'x'\n    notify(send)\n}\n"
+        let file = hz_rename(HZ_ROOT, ["vars/notify.groovy", HZ_NOTIFY], "Jenkinsfile", main.replace("notify(", "noti¦fy("), "send")?
+        assert file.contains("\"error\"")
+
+        let function = hz_rename(HZ_ROOT, ["vars/log.groovy", HZ_LOG], "vars/log.groovy", HZ_LOG.replace("def info", "def in¦fo"), "message")?
+        assert function.contains("\"error\"")
+    }
+}
+
+test "riesgo: la misma carpeta escrita de dos formas no edita dos veces" {
+    provide { Native, std.sys.MemFs } {
+        let start: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///repo/\",\"initializationOptions\":{\"libraryPaths\":[\"../repo//\"]},\"capabilities\":{\"workspace\":{\"workspaceEdit\":{\"resourceOperations\":[\"rename\"]}}}}}"
+        let reply = hz_rename(start, ["vars/notify.groovy", HZ_NOTIFY], "Jenkinsfile", "noti¦fy('x')\n", "tell")?
+        assert summary(reply)? == "Jenkinsfilex1 vars/notify.groovy>vars/tell.groovy"
+    }
+}
+
+test "riesgo: miembros que otra clase hereda" {
+    provide { Native, std.sys.MemFs } {
+        let base: str = "package org.acme\n\nclass Base {\n    void sweep() {}\n}\n"
+        let sub: str = "package org.acme\n\nclass Sub extends Base {\n    void go() { sweep() }\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["src/org/acme/Base.groovy", base.clone(), "src/org/acme/Sub.groovy", sub], "src/org/acme/Base.groovy", base.replace("sweep", "swe¦ep"), "clean")?
+        assert reply.contains("\"error\"")
+        assert reply.contains("Sub")
+    }
+}
+
+test "riesgo: campos usados como clave al construir, y nombres que Groovy llama solo" {
+    provide { Native, std.sys.MemFs } {
+        let conf: str = "package org.acme\n\nclass Conf {\n    String image\n    String getTitle() { image }\n    String toString() { image }\n}\n"
+        let main: str = "import org.acme.Conf\n\nnode {\n    def c = new Conf(image: 'a')\n    echo c.image\n    echo c.title\n}\n"
+        let files: Vec<str> = ["src/org/acme/Conf.groovy", conf.clone(), "Jenkinsfile", main.clone()]
+        let keyed = hz_rename(HZ_ROOT, files, "Jenkinsfile", main.replace("c.image", "c.ima¦ge"), "picture")?
+        assert keyed.contains("\"error\"")
+        let accessor = hz_rename(HZ_ROOT, files, "src/org/acme/Conf.groovy", conf.replace("getTitle", "getTi¦tle"), "getName")?
+        assert accessor.contains("\"error\"")
+        let special = hz_rename(HZ_ROOT, files, "src/org/acme/Conf.groovy", conf.replace("toString", "toStr¦ing"), "show")?
+        assert special.contains("\"error\"")
+    }
+}
+
+test "riesgo: un paquete llamado build también se revisa" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src/org/acme/build")?
+        let tool: str = "package org.acme.build\n\nclass Packer {\n}\n"
+        let user: str = "package org.acme.build\n\nclass Caller {\n    Packer make() { new Packer() }\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["src/org/acme/build/Packer.groovy", tool.clone(), "src/org/acme/build/Caller.groovy", user.clone()], "src/org/acme/build/Packer.groovy", tool.replace("Packer", "Pack¦er"), "Zipper")?
+        assert hz_applied(reply, "src/org/acme/build/Caller.groovy", user)? == user.replace("Packer", "Zipper")
+    }
+}
+
+test "riesgo: dos librerías con el mismo vars" {
+    provide { Native, std.sys.MemFs } {
+        let start: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceFolders\":[{\"uri\":\"file:///repo\",\"name\":\"a\"},{\"uri\":\"file:///otra\",\"name\":\"b\"}],\"capabilities\":{\"workspace\":{\"workspaceEdit\":{\"resourceOperations\":[\"rename\"]}}}}}"
+        std.sys.Fs.make_dir_all("/otra/vars")?
+        std.sys.write_text("/otra/vars/notify.groovy", HZ_NOTIFY)?
+        std.sys.write_text("/otra/Jenkinsfile", "notify('b')\n")?
+        let reply = hz_rename(start, ["vars/notify.groovy", HZ_NOTIFY], "Jenkinsfile", "noti¦fy('a')\n", "tell")?
+        assert reply.contains("\"error\"")
+        assert reply.contains("/otra/vars/notify.groovy")
+    }
+}
+
+test "riesgo: un archivo que no se puede leer y menciona el nombre" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/vars")?
+        // Latin-1: la é es un solo byte y el archivo no es UTF-8.
+        let latin: Vec<u8> = []
+        for i in 0u64.."// despu".len() {
+            latin.push("// despu".byte(i))
+        }
+        latin.push(233u8)
+        for i in 0u64.."s\nnotify('x')\n".len() {
+            latin.push("s\nnotify('x')\n".byte(i))
+        }
+        std.sys.Fs.write("/repo/viejo.groovy", latin)?
+        let reply = hz_rename(HZ_ROOT, ["vars/notify.groovy", HZ_NOTIFY], "Jenkinsfile", "noti¦fy('x')\n", "tell")?
+        assert reply.contains("\"error\"")
+        assert reply.contains("viejo.groovy")
+    }
+}
+
+test "riesgo: el nombre nuevo pisa un paso o un tipo que ya se usa" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "node {\n    checkout scm\n    notify('a')\n}\n"
+        let step = hz_rename(HZ_ROOT, ["vars/notify.groovy", HZ_NOTIFY], "Jenkinsfile", main.replace("notify(", "noti¦fy("), "checkout")?
+        assert step.contains("ya se usa en")
+        let recursive = hz_rename(HZ_ROOT, ["vars/log.groovy", HZ_LOG], "vars/log.groovy", HZ_LOG.replace("def info", "def in¦fo"), "echo")?
+        assert recursive.contains("ya se usa en")
+        let typed = hz_rename(HZ_ROOT, ["src/org/acme/Ver.groovy", HZ_VER], "src/org/acme/Ver.groovy", HZ_VER.replace("class Ver", "class V¦er"), "String")?
+        assert typed.contains("ya se usa en")
+    }
+}
+
+test "riesgo: interpolaciones en cadenas triples y de barras" {
+    provide { Native, std.sys.MemFs } {
+        let main: str = "node {\n    def tag = 'x'\n    sh \"\"\"docker push $${tag} \\$${HOME} $$tag\"\"\"\n    def re = /^$${tag}.*/\n    def other = $$/v-$${tag}/$$\n    sh 'echo $$tag'\n}\n"
+        let reply = hz_rename(HZ_ROOT, [], "Jenkinsfile", main.replace("def tag", "def ta¦g"), "ver")?
+        assert hz_applied(reply, "Jenkinsfile", main)? == "node {\n    def ver = 'x'\n    sh \"\"\"docker push $${ver} \\$${HOME} $$ver\"\"\"\n    def re = /^$${ver}.*/\n    def other = $$/v-$${ver}/$$\n    sh 'echo $$tag'\n}\n"
+    }
+}
+
+test "desde def call se renombra el vars entero" {
+    provide { Native, std.sys.MemFs } {
+        let reply = hz_rename(HZ_ROOT, ["vars/notify.groovy", HZ_NOTIFY, "Jenkinsfile", "notify('a')\nnotify.call('b')\n"], "vars/notify.groovy", HZ_NOTIFY.replace("def call", "def ca¦ll"), "tell")?
+        assert summary(reply)? == "Jenkinsfilex2 vars/notify.groovy>vars/tell.groovy"
+
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, HZ_ROOT)
+        let prepared = request_at(mut server, parser, "/repo/vars/notify.groovy", HZ_NOTIFY.replace("def call", "def ca¦ll"), "textDocument/prepareRename", "")?
+        assert prepared.contains("\"placeholder\":\"notify\"")
+    }
+}
+
+test "riesgo: métodos importados con import static" {
+    provide { Native, std.sys.MemFs } {
+        let util: str = "package org.acme\n\nclass Util {\n    static String slug(String text) { text }\n}\n"
+        let main: str = "import static org.acme.Util.slug\n\nnode {\n    echo slug('a')\n}\n"
+        let reply = hz_rename(HZ_ROOT, ["src/org/acme/Util.groovy", util.clone(), "Jenkinsfile", main.clone()], "src/org/acme/Util.groovy", util.replace("slug", "sl¦ug"), "tag")?
+        assert hz_applied(reply, "src/org/acme/Util.groovy", util)? == util.replace("slug", "tag")
+        assert hz_applied(reply, "Jenkinsfile", main)? == main.replace("slug", "tag")
+    }
+}

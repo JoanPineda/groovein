@@ -1,0 +1,328 @@
+/// El paquete, los `import` y las clases de un archivo, con sus miembros.
+///
+/// Se sacan de los tokens y sus llaves emparejadas, así que sirven aunque el archivo esté a medio
+/// escribir o use algo que la gramática todavía no entiende.
+namespace groovein
+
+/// Anidamiento máximo de clases dentro de clases.
+priv const MAX_CLASS_NEST: u32 = 8
+
+@derive(Copy, std.Eq)
+pub enum MemberKind {
+    Method,
+    Constructor,
+    Field,
+    Constant,
+}
+
+pub struct Member {
+    pub kind: MemberKind,
+    pub name: str,
+    pub name_lo: u64,
+    /// El tipo de un campo o lo que devuelve un método; vacío si es `def` o no se dice.
+    pub type_name: str,
+    pub params: Vec<Param>,
+    pub is_static: bool,
+    pub doc: str,
+}
+
+pub struct Class {
+    /// `class`, `interface`, `enum` o `trait`.
+    pub keyword: str,
+    pub name: str,
+    pub name_lo: u64,
+    /// Lo que sigue al nombre: `extends X implements Y`.
+    pub heritage: str,
+    pub doc: str,
+    /// Bytes entre los que está el cuerpo.
+    pub body_lo: u64,
+    pub body_hi: u64,
+    pub members: Vec<Member>,
+}
+
+/// Un `import`. `alias` es el nombre con el que se usa; `*` para importar un paquete.
+pub struct Import {
+    pub path: str,
+    pub alias: str,
+    pub is_static: bool,
+}
+
+fn is_class_keyword(word: str) -> bool {
+    match word {
+        "class" | "interface" | "enum" | "trait" => true,
+        _ => false,
+    }
+}
+
+/// El nombre con puntos que empieza en el token `k`, y el token que le sigue.
+priv fn dotted_from(s: Source, k: u64, mut out: str) -> u64 {
+    let at: u64 = k
+    while s.is_kind(at, .Word) {
+        out.push(s.word(at))
+        at += 1
+        if !s.is(at, ".") { break }
+        out.push(".")
+        at += 1
+        if s.is(at, "*") {
+            out.push("*")
+            at += 1
+            break
+        }
+    }
+    at
+}
+
+pub fn package_of(s: Source) -> str {
+    for k in 0u64..s.count() {
+        if s.is(k, "package") {
+            let name: str = ""
+            let _ = dotted_from(s, k + 1u64, mut name)
+            return name
+        }
+    }
+    ""
+}
+
+pub fn imports_of(s: Source) -> Vec<Import> {
+    let imports: Vec<Import> = []
+    for k in 0u64..s.count() {
+        if !s.is(k, "import") { continue }
+        let from: u64 = k + 1u64
+        let is_static: bool = s.is(from, "static")
+        if is_static { from += 1 }
+        let path: str = ""
+        let next: u64 = dotted_from(s, from, mut path)
+        if path.is_empty() { continue }
+        let alias: str = last_part(path)
+        if s.is(next, "as") && s.is_kind(next + 1u64, .Word) { alias = s.word(next + 1u64) }
+        imports.push(Import { path, alias, is_static })
+    }
+    imports
+}
+
+/// Lo que sigue al último punto.
+pub fn last_part(path: str) -> str {
+    let parts: Vec<str> = path.split(".")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn classes_of(s: Source) -> Vec<Class> {
+    let classes: Vec<Class> = []
+    for k in 0u64..s.count() {
+        if !s.is_kind(k, .Word) || !is_class_keyword(s.word(k)) || !s.is_kind(k + 1u64, .Word) { continue }
+        // `x.class` no declara nada.
+        if k > 0 && (s.is(k - 1u64, ".") || s.is(k - 1u64, "?.")) { continue }
+        let open: u64 = k + 2u64
+        while open < s.count() && !s.is(open, "{") && open < k + 40u64 {
+            open += 1
+        }
+        if !s.is(open, "{") { continue }
+        let close: u64 = match s.pair(open) { .Some(c) => c, .None => s.count() }
+        let name: str = s.word(k + 1u64)
+        let heritage: str = ""
+        let name_tok: Tok = s.lexed.toks[k + 1u64]
+        let open_tok: Tok = s.lexed.toks[open]
+        if open_tok.lo > name_tok.hi { heritage = s.text[name_tok.hi..open_tok.lo].trim().clone() }
+        let body_hi: u64 = if close < s.count() { s.lexed.toks[close].lo } else { s.text.len() }
+        let members: Vec<Member> = members_of(s, open + 1u64, close, name, s.is(k, "enum"))
+        classes.push(Class {
+            keyword: s.word(k),
+            name,
+            name_lo: name_tok.lo,
+            heritage,
+            doc: description(doc_before(s, k)),
+            body_lo: open_tok.hi,
+            body_hi,
+            members,
+        })
+    }
+    classes
+}
+
+/// Salta lo que empieza en `k` si es un grupo entre paréntesis, corchetes o llaves.
+priv fn after_group(s: Source, k: u64, end: u64) -> u64 {
+    match s.pair(k) {
+        .Some(close) => if close > k { close + 1u64 } else { k + 1u64 },
+        .None => end,
+    }
+}
+
+priv fn skip_blank(s: Source, k: u64) -> u64 {
+    let at: u64 = k
+    while s.is_kind(at, .Newline) || s.is_kind(at, .Comment) {
+        at += 1
+    }
+    at
+}
+
+/// Las declaraciones entre los tokens `from` y `to`, el cuerpo de una clase.
+priv fn members_of(s: Source, from: u64, to: u64, class_name: str, is_enum: bool) -> Vec<Member> {
+    let members: Vec<Member> = []
+    let k: u64 = from
+    let doc: str = ""
+    if is_enum { k = constants(s, from, to, mut members) }
+    // Las palabras de la declaración que se está leyendo.
+    let head: Vec<u64> = []
+    while k < to && k < s.count() {
+        if s.is_kind(k, .Doc) {
+            doc = s.word(k)
+            k += 1
+        } else if s.is_kind(k, .Comment) {
+            k += 1
+        } else if s.is(k, "@") {
+            // Una anotación, con sus argumentos.
+            let name: str = ""
+            k = dotted_from(s, k + 1u64, mut name)
+            if s.is(k, "(") { k = after_group(s, k, to) }
+        } else if s.is_kind(k, .Newline) || s.is(k, ";") {
+            if head.len() >= 2u64 { members.push(field(s, head, doc)) }
+            if !head.is_empty() { doc = "" }
+            head.clear()
+            k += 1
+        } else if s.is(k, "=") {
+            if !head.is_empty() { members.push(field(s, head, doc)) }
+            head.clear()
+            doc = ""
+            k = after_value(s, k + 1u64, to)
+        } else if s.is(k, "(") {
+            let declares_class: bool = head.any { h => is_class_keyword(s.word(h)) }
+            if head.is_empty() || declares_class {
+                k = after_group(s, k, to)
+                continue
+            }
+            let name: u64 = head[head.len() - 1u64]
+            let close: u64 = match s.pair(k) { .Some(c) => c, .None => to }
+            let params: Vec<Param> = parameters(s, k + 1u64, close)
+            let kind: MemberKind = if s.word(name) == class_name { .Constructor } else { .Method }
+            let type_name: str = if kind is .Method { written_type(s, head) } else { "" }
+            members.push(Member {
+                kind,
+                name: s.word(name),
+                name_lo: s.lexed.toks[name].lo,
+                type_name,
+                params,
+                is_static: head.any { h => s.is(h, "static") },
+                doc: description(doc),
+            })
+            head.clear()
+            doc = ""
+            k = skip_blank(s, close + 1u64)
+            if s.is(k, "throws") {
+                while k < to && !s.is(k, "{") {
+                    k += 1
+                }
+            }
+            if s.is(k, "{") { k = after_group(s, k, to) }
+        } else if s.is(k, "{") {
+            // Un bloque estático o una clase interna.
+            head.clear()
+            doc = ""
+            k = after_group(s, k, to)
+        } else {
+            if s.is_kind(k, .Word) {
+                head.push(k)
+            } else if s.is(k, "<") {
+                // `Map<String, List<String>>`: los genéricos no son parte del nombre.
+                k = after_generics(s, k, to)
+                continue
+            }
+            k += 1
+        }
+    }
+    if head.len() >= 2u64 { members.push(field(s, head, doc)) }
+    members
+}
+
+priv fn after_generics(s: Source, k: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let at: u64 = k
+    while at < to && !s.is_kind(at, .Newline) {
+        if s.is(at, "<") {
+            depth += 1
+        } else if s.is(at, ">") {
+            if depth <= 1u64 { return at + 1u64 }
+            depth -= 1
+        } else if s.is(at, ">>") {
+            if depth <= 2u64 { return at + 1u64 }
+            depth -= 2
+        }
+        at += 1
+    }
+    at
+}
+
+/// El final del valor de un campo: el primer salto de línea o `;` fuera de grupos.
+priv fn after_value(s: Source, k: u64, to: u64) -> u64 {
+    let at: u64 = skip_blank(s, k)
+    while at < to && at < s.count() {
+        if s.is_kind(at, .Open) {
+            at = after_group(s, at, to)
+        } else if s.is_kind(at, .Newline) || s.is(at, ";") {
+            break
+        } else {
+            at += 1
+        }
+    }
+    at
+}
+
+priv fn is_modifier(word: str) -> bool {
+    match word {
+        "public" | "private" | "protected" | "static" | "final" | "abstract" | "synchronized" | "transient" | "volatile" | "def" => true,
+        _ => false,
+    }
+}
+
+/// El tipo escrito antes del nombre, que es la última palabra de `head`.
+priv fn written_type(s: Source, head: Vec<u64>) -> str {
+    if head.len() < 2u64 { return "" }
+    let at: u64 = head[head.len() - 2u64]
+    if is_modifier(s.word(at)) { "" } else { s.word(at) }
+}
+
+priv fn field(s: Source, head: Vec<u64>, doc: str) -> Member {
+    let name: u64 = head[head.len() - 1u64]
+    Member {
+        kind: .Field,
+        name: s.word(name),
+        name_lo: s.lexed.toks[name].lo,
+        type_name: written_type(s, head),
+        params: [],
+        is_static: head.any { h => s.is(h, "static") },
+        doc: description(doc),
+    }
+}
+
+/// Las constantes al principio de un `enum`. Devuelve dónde siguen las demás declaraciones.
+priv fn constants(s: Source, from: u64, to: u64, mut members: Vec<Member>) -> u64 {
+    let k: u64 = from
+    let doc: str = ""
+    loop {
+        k = skip_blank(s, k)
+        if s.is_kind(k, .Doc) {
+            doc = s.word(k)
+            k += 1
+            continue
+        }
+        if k >= to || !s.is_kind(k, .Word) || is_modifier(s.word(k)) { return k }
+        let next: u64 = k + 1u64
+        if s.is(next, "(") { next = after_group(s, next, to) }
+        if s.is(next, "{") { next = after_group(s, next, to) }
+        let after: u64 = skip_blank(s, next)
+        // Algo como `String nombre` ya no es una constante.
+        if !s.is(after, ",") && !s.is(after, ";") && after < to { return k }
+        members.push(Member {
+            kind: .Constant,
+            name: s.word(k),
+            name_lo: s.lexed.toks[k].lo,
+            type_name: "",
+            params: [],
+            is_static: true,
+            doc: description(doc),
+        })
+        doc = ""
+        if !s.is(after, ",") { return after + 1u64 }
+        k = after + 1u64
+    }
+}

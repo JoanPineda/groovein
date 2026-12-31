@@ -1,0 +1,59 @@
+/// Conversión entre las URI `file://` del editor y rutas del disco.
+namespace groovein
+
+/// La ruta de una URI. Lo que no es `file://` se devuelve tal cual, para usarlo como nombre.
+pub fn path_of(uri: str) -> str {
+    if !uri.starts_with("file://") { return uri.clone() }
+    let rest: str = uri[7..uri.len()].clone()
+    // `file://localhost/x`: el nombre de la máquina no es parte de la ruta.
+    let slash: u64 = try { rest.find("/")? } catch { NotFound { .. } => 0u64 }
+    let encoded: str = rest[slash..rest.len()].clone()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < encoded.len() {
+        let b: u8 = encoded.byte(i)
+        if b == '%' && i + 2u64 < encoded.len() {
+            if hex_value(encoded.byte(i + 1u64)) is .Some(high) {
+                if hex_value(encoded.byte(i + 2u64)) is .Some(low) {
+                    out.push_byte(high * 16u8 + low)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let decoded: str = try { out.to_str()? } catch { std.Malformed { .. } => uri.clone() }
+    if !decoded.starts_with("/") { return decoded }
+    std.path.normalize(decoded)
+}
+
+/// La URI `file://` de una ruta absoluta.
+pub fn uri_of(path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0u64..path.len() {
+        let b: u8 = path.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+    }
+    let encoded: str = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    encoded
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn hex_digit(value: u8) -> u8 {
+    if value < 10u8 { '0' + value } else { 'A' + (value - 10u8) }
+}

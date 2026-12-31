@@ -1,0 +1,207 @@
+/// Los pasos comunes de Jenkins, los enlaces de `withCredentials`, las secciones de un pipeline
+/// declarativo y las propiedades de `env`, `params` y `currentBuild`.
+namespace groovein
+
+pub struct Step {
+    pub name: str,
+    /// `String script`, `boolean returnStdout`...
+    pub params: Vec<str>,
+    /// Lo que inserta un editor que entiende fragmentos.
+    pub snippet: str,
+    pub doc: str,
+}
+
+priv fn step(name: str, params: str, snippet: str, doc: str) -> Step {
+    let list: Vec<str> = []
+    for part in params.split(", ") {
+        if !part.is_empty() { list.push(part.clone()) }
+    }
+    Step { name: name.clone(), params: list, snippet: snippet.clone(), doc: doc.clone() }
+}
+
+pub fn Step.signature(s: Step) -> str {
+    "${s.name}(${std.text.join(s.params, ", ")})"
+}
+
+/// El nombre con el que se escribe cada parámetro: la última palabra.
+pub fn param_name(label: str) -> str {
+    let parts: Vec<str> = label.split(" ")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Los pasos que se pueden escribir en un bloque de código.
+pub fn pipeline_steps() -> Vec<Step> {
+    [
+        step("sh", "String script, boolean returnStdout, boolean returnStatus, String encoding, String label",
+            "sh '$$0'", "Ejecuta un script de shell. Con `returnStdout: true` devuelve lo que imprimió; con `returnStatus: true`, su código de salida."),
+        step("echo", "String message", "echo \"$$0\"", "Escribe un mensaje en la consola."),
+        step("stage", "String name, boolean concurrency", "stage('$$1') {\n    $$0\n}", "Una etapa del pipeline."),
+        step("node", "String label", "node {\n    $$0\n}", "Ejecuta el bloque en un agente que tenga la etiqueta."),
+        step("dir", "String path", "dir('$$1') {\n    $$0\n}", "Ejecuta el bloque dentro de otra carpeta del espacio de trabajo."),
+        step("withEnv", "List overrides", "withEnv(['$$1']) {\n    $$0\n}", "Variables de entorno (`'NOMBRE=valor'`) solo para el bloque."),
+        step("withCredentials", "List bindings", "withCredentials([$$1]) {\n    $$0\n}", "Deja credenciales en variables solo para el bloque."),
+        step("timeout", "int time, String unit, boolean activity", "timeout(time: $$1, unit: 'MINUTES') {\n    $$0\n}", "Interrumpe el bloque si tarda demasiado. La unidad por omisión es `MINUTES`."),
+        step("retry", "int count, List conditions", "retry($$1) {\n    $$0\n}", "Repite el bloque si falla."),
+        step("readJSON", "String file, String text, boolean returnPojo", "readJSON file: '$$0'", "Lee JSON de un archivo o de un texto."),
+        step("podTemplate", "String label, String name, String namespace, String cloud, String inheritFrom, String yaml, List containers, List volumes, String serviceAccount, String nodeSelector, int idleMinutes, int instanceCap",
+            "podTemplate($$1) {\n    node(POD_LABEL) {\n        $$0\n    }\n}", "Define un pod de Kubernetes como agente."),
+        step("container", "String name, String shell", "container('$$1') {\n    $$0\n}", "Ejecuta el bloque en un contenedor del pod."),
+        step("containerTemplate", "String name, String image, String command, String args, boolean ttyEnabled, boolean alwaysPullImage, String resourceRequestCpu, String resourceLimitMemory",
+            "containerTemplate(name: '$$1', image: '$$2')", "Un contenedor dentro de `podTemplate`."),
+        step("script", "", "script {\n    $$0\n}", "Código de pipeline con script dentro de uno declarativo."),
+    ]
+}
+
+/// Lo que va dentro de `withCredentials([ ... ])`.
+pub fn credential_bindings() -> Vec<Step> {
+    [
+        step("string", "String credentialsId, String variable",
+            "string(credentialsId: '$$1', variable: '$$2')", "Un texto secreto."),
+        step("file", "String credentialsId, String variable",
+            "file(credentialsId: '$$1', variable: '$$2')", "Un archivo secreto."),
+        step("usernamePassword", "String credentialsId, String usernameVariable, String passwordVariable",
+            "usernamePassword(credentialsId: '$$1', usernameVariable: '$$2', passwordVariable: '$$3')", "Usuario y contraseña en dos variables."),
+        step("usernameColonPassword", "String credentialsId, String variable",
+            "usernameColonPassword(credentialsId: '$$1', variable: '$$2')", "`usuario:contraseña` en una variable."),
+        step("sshUserPrivateKey", "String credentialsId, String keyFileVariable, String passphraseVariable, String usernameVariable",
+            "sshUserPrivateKey(credentialsId: '$$1', keyFileVariable: '$$2')", "Una llave SSH."),
+    ]
+}
+
+/// Los tipos de parámetro dentro de `parameters { ... }`.
+pub fn parameter_kinds() -> Vec<Step> {
+    [
+        step("string", "String name, String defaultValue, String description, boolean trim",
+            "string(name: '$$1', defaultValue: '$$2')", "Un parámetro de texto."),
+        step("text", "String name, String defaultValue, String description", "text(name: '$$1')", "Un parámetro de texto de varias líneas."),
+        step("booleanParam", "String name, boolean defaultValue, String description", "booleanParam(name: '$$1', defaultValue: $$2)", "Una casilla."),
+        step("choice", "String name, List choices, String description", "choice(name: '$$1', choices: ['$$2'])", "Una lista de opciones."),
+        step("password", "String name, String defaultValue, String description", "password(name: '$$1')", "Un parámetro secreto."),
+    ]
+}
+
+pub fn step_in(steps: Vec<Step>, name: str) -> Option<Step> {
+    for s in steps {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// El paso, enlace o parámetro que se llama `name` estando dentro de los bloques `blocks`.
+pub fn step_named(name: str, blocks: Vec<str>) -> Option<Step> {
+    if inside_parameters(blocks) {
+        if step_in(parameter_kinds(), name) is .Some(found) { return .Some(found) }
+    }
+    if step_in(pipeline_steps(), name) is .Some(found) { return .Some(found) }
+    step_in(credential_bindings(), name)
+}
+
+pub fn inside_parameters(blocks: Vec<str>) -> bool {
+    !blocks.is_empty() && blocks[blocks.len() - 1u64] == "parameters"
+}
+
+/// Las secciones que se pueden escribir en el bloque más interno de un pipeline declarativo.
+/// Vacío si ahí va código.
+pub fn sections_for(blocks: Vec<str>) -> Vec<str> {
+    if blocks.is_empty() || blocks[0] != "pipeline" || blocks.contains("script") { return [] }
+    let inner: str = blocks[blocks.len() - 1u64]
+    let names: str = match inner {
+        "pipeline" => "agent stages environment options parameters post tools triggers libraries",
+        "stages" | "parallel" => "stage",
+        "stage" => "agent steps when environment options post stages parallel tools input matrix",
+        "post" => "always success failure unstable changed cleanup aborted fixed regression unsuccessful",
+        "when" => "branch expression environment equals not allOf anyOf tag buildingTag changeRequest changelog changeset triggeredBy beforeAgent",
+        "agent" => "label docker dockerfile kubernetes node any none",
+        "options" => "timeout retry buildDiscarder disableConcurrentBuilds disableResume skipDefaultCheckout timestamps",
+        "tools" => "maven jdk gradle",
+        "triggers" => "cron pollSCM upstream",
+        _ => "",
+    }
+    let found: Vec<str> = []
+    for name in names.split(" ") {
+        if !name.is_empty() { found.push(name.clone()) }
+    }
+    found
+}
+
+/// Dentro de `environment` los nombres son libres.
+pub fn names_are_free(blocks: Vec<str>) -> bool {
+    !blocks.is_empty() && blocks[0] == "pipeline" && blocks[blocks.len() - 1u64] == "environment"
+}
+
+priv const ENV_VARS: str = "BRANCH_NAME BUILD_ID BUILD_NUMBER BUILD_TAG BUILD_URL CHANGE_BRANCH CHANGE_ID CHANGE_TARGET EXECUTOR_NUMBER GIT_BRANCH GIT_COMMIT GIT_URL JENKINS_URL JOB_BASE_NAME JOB_NAME JOB_URL NODE_NAME TAG_NAME WORKSPACE"
+
+priv const BUILD_PROPERTIES: str = "absoluteUrl buildVariables changeSets currentResult description displayName duration durationString fullDisplayName fullProjectName id keepLog number previousBuild previousSuccessfulBuild projectName rawBuild result startTimeInMillis"
+
+priv fn words(list: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for word in list.split(" ") {
+        found.push(word.clone())
+    }
+    found
+}
+
+priv fn add_once(mut names: Vec<str>, name: str) {
+    if !name.is_empty() && !names.contains(name) { names.push(name.clone()) }
+}
+
+/// El nombre que hay en una cadena: `'TARGET'` o `'NOMBRE=valor'`.
+priv fn quoted_name(s: Source, k: u64) -> str {
+    if !s.is_kind(k, .Str) { return "" }
+    let word: str = s.word(k)
+    if word.len() < 2u64 { return "" }
+    let inner: str = word[1..word.len() - 1u64].clone()
+    let cut: u64 = try { inner.find("=")? } catch { NotFound { .. } => inner.len() }
+    let name: str = inner[0..cut].clone()
+    if name.contains(" ") || name.contains("$$") { "" } else { name }
+}
+
+/// Las variables de entorno: las que declara este archivo y las que pone Jenkins.
+pub fn environment_names(s: Source) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in 0u64..s.count() {
+        if s.is(k, "environment") && s.is(k + 1u64, "{") {
+            let close: u64 = match s.pair(k + 1u64) { .Some(c) => c, .None => s.count() }
+            let at: u64 = k + 2u64
+            while at < close {
+                if s.is_kind(at, .Word) && s.is(at + 1u64, "=") { add_once(mut names, s.word(at)) }
+                at += 1
+            }
+        } else if s.is(k, "env") && s.is(k + 1u64, ".") && s.is_kind(k + 2u64, .Word) && s.is(k + 3u64, "=") {
+            add_once(mut names, s.word(k + 2u64))
+        } else if s.is(k, "withEnv") && s.is(k + 1u64, "(") && s.is(k + 2u64, "[") {
+            let close: u64 = match s.pair(k + 2u64) { .Some(c) => c, .None => s.count() }
+            let at: u64 = k + 3u64
+            while at < close {
+                add_once(mut names, quoted_name(s, at))
+                at += 1
+            }
+        }
+    }
+    for name in words(ENV_VARS) {
+        add_once(mut names, name)
+    }
+    names
+}
+
+/// Los parámetros que declara este archivo: `name: 'X'` dentro de `parameters`.
+pub fn parameter_names(s: Source) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in 0u64..s.count() {
+        if !s.is(k, "parameters") { continue }
+        let open: u64 = k + 1u64
+        if !s.is(open, "{") && !s.is(open, "(") { continue }
+        let close: u64 = match s.pair(open) { .Some(c) => c, .None => s.count() }
+        let at: u64 = open + 1u64
+        while at < close {
+            if s.is(at, "name") && s.is(at + 1u64, ":") { add_once(mut names, quoted_name(s, at + 2u64)) }
+            at += 1
+        }
+    }
+    names
+}
+
+pub fn build_properties() -> Vec<str> {
+    words(BUILD_PROPERTIES)
+}

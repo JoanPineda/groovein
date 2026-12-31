@@ -1,0 +1,474 @@
+=== B01 `utils.` alone in the file
+utils.<CUR>
+=== B02 `utils.` last line of a function, defs around
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def utils = new Utils(this)
+    utils.<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B03 `utils.dep` partial name
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    utils.dep<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B04 `utils.deploy(` unclosed call
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    utils.deploy(<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B05 `def x = utils.`
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def x = utils.<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B06 `utils.` followed by more valid lines
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    utils.<CUR>
+    sh 'make'
+    def y = 1
+    echo "${y}"
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B07 `def x = utils.` followed by more valid lines
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def x = utils.<CUR>
+    def y = 1
+    sh 'make'
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B08 unclosed brace in the middle
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    if (args.x) {
+        echo 'x'
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B09 unclosed single-quoted string
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    sh 'make
+    echo 'x'
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B10 unclosed triple string
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    sh """
+    make
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B11 half-written `utils.deploy(name: `
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    utils.deploy(name: <CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B12 `utils.` in class method
+class Before {
+    String a() { return 'a' }
+}
+
+class Mid {
+    def steps
+    String first() { return 'f' }
+    void work(String x) {
+        steps.<CUR>
+    }
+    String last() { return 'l' }
+}
+=== B13 `def x = utils.` then closing brace and another function
+def a() {
+  def x = utils.<CUR>
+}
+
+def b() { }
+=== B14 `x = utils.` in a function, typed definitions after
+def call(Map args) {
+    x = utils.<CUR>
+}
+
+String after(String b) {
+    b
+}
+
+class Later {
+    void run() { }
+}
+=== B15 `def x = sh script:` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def x = sh script: <CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B16 `catch (` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    try {
+        go()
+    } catch (<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B17 `for (String s` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    for (String s<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B18 generic type unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    List<<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B19 `def (a,` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def (a, <CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B20 `new ` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def x = new <CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B21 closure left open
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    args.each {<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B22 `def x =` unfinished
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    def x = <CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B23 `env.` before the closing brace
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    echo env.<CUR>
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== B24 parameter list being typed
+def before(String a) {
+    echo a
+}
+
+def call(java.util.<CUR>
+
+def after(int b) {
+    echo "${b}"
+}
+=== B25 `utils.` in a constructor body
+class Mid {
+    Mid(def steps) {
+        steps.<CUR>
+    }
+    String last() { return 'l' }
+}
+=== B26 `utils.` as last statement of a closure in a method
+def before(String a) {
+    echo a
+}
+
+def call(Map args) {
+    node('x') {
+        utils.<CUR>
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P01 `utils.` in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    utils.<CUR>
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P02 `utils.dep` in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    utils.dep<CUR>
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P03 `utils.deploy(` in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    utils.deploy(<CUR>
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P04 `def x = utils.` in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    def x = utils.<CUR>
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P05 `utils.` then more lines in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    utils.<CUR>
+                    sh 'make'
+                    def y = 1
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P06 unclosed brace in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    if (x) {
+                        echo 'x'
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}
+=== P07 unclosed string in pipeline script
+def before(String a) {
+    echo a
+}
+
+pipeline {
+    agent any
+    stages {
+        stage('One') {
+            steps {
+                script {
+                    sh 'make
+                }
+            }
+        }
+        stage('Two') {
+            steps { echo 'two' }
+        }
+    }
+}
+
+def after(int b) {
+    echo "${b}"
+}

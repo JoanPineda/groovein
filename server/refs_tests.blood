@@ -1,0 +1,194 @@
+/// Referencias y renombrar, con mensajes LSP, sobre una librería en memoria.
+namespace groovein
+
+const DEPLOY: str = "import org.acme.ci.Version\n\ndef call(Map args = [:]) {\n    Version v = Version.parse(args.version)\n    log.info \"deploy $${v.major}\"\n}\n\ndef rollback(String name) {\n    log.info name\n}\n"
+
+const LOG: str = "def info(String message) {\n    echo message\n}\n\ndef warn(String message) {\n    info(message)\n}\n"
+
+const RELEASE_SRC: str = "package org.acme.ci\n\nclass Version {\n    final int major\n\n    Version(int major) {\n        this.major = major\n    }\n\n    static Version parse(String text) {\n        return new Version(text as int)\n    }\n}\n"
+
+const MAIN: str = "import org.acme.ci.Version\n\nnode {\n    deployApp(version: '1')\n    deployApp.rollback('x')\n    log.info 'uso' // log.info en un comentario\n    echo 'log.info en una cadena'\n    def info = Version.parse('2')\n    echo \"$${info.major}\"\n    ['a'].each { log -> echo log }\n}\n"
+
+const ROOT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///repo\",\"capabilities\":{\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\"]}}}}}"
+
+fn write_library() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/vars")?
+    std.sys.Fs.make_dir_all("/repo/src/org/acme/ci")?
+    std.sys.write_text("/repo/vars/deployApp.groovy", DEPLOY)?
+    std.sys.write_text("/repo/vars/deployApp.txt", "Ayuda\n")?
+    std.sys.write_text("/repo/vars/log.groovy", LOG)?
+    std.sys.write_text("/repo/src/org/acme/ci/Version.groovy", RELEASE_SRC)?
+    std.sys.write_text("/repo/Jenkinsfile", MAIN)?
+}
+
+fn open_file(mut server: Server, parser: Parser, path: str, text: str) needs { std.sys.Fs, Native } {
+    let item: str = std.json.encode<DocumentItem>(DocumentItem { uri: "file://$path", version: 1, text: text.clone() })
+    let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$item}}")
+}
+
+/// Abre `path` con `marked` y manda `method` en la marca `¦`.
+fn request_at(mut server: Server, parser: Parser, path: str, marked: str, method: str, extra: str) -> str needs { std.sys.Fs, Native } fails { NotFound } {
+    let at: u64 = marked.find("¦")?
+    let text: str = marked.replace("¦", "")
+    open_file(mut server, parser, path, text)
+    let where: str = std.json.encode<Position>(LineIndex.build(text).position(text, at))
+    let replies: Vec<str> = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":{\"textDocument\":{\"uri\":\"file://$path\"},\"position\":$where$extra}}")
+    assert replies.len() == 1
+    replies[0].clone()
+}
+
+@derive(std.Json)
+struct ReferencesReply {
+    pub result: Vec<Location>,
+}
+
+@derive(std.Json)
+struct RenameChange {
+    @std.Json(rename: "textDocument") pub text_document: Option<VersionedEdit>,
+    pub edits: Option<Vec<TextEdit>>,
+    pub kind: Option<str>,
+    @std.Json(rename: "oldUri") pub old_uri: Option<str>,
+    @std.Json(rename: "newUri") pub new_uri: Option<str>,
+}
+
+@derive(std.Json)
+struct RenameResult {
+    @std.Json(rename: "documentChanges") pub document_changes: Vec<RenameChange>,
+}
+
+@derive(std.Json)
+struct RenameReply {
+    pub result: RenameResult,
+}
+
+/// `archivo:línea` de cada referencia, en orden.
+fn references(reply: str) -> str fails { std.json.Bad } {
+    let found: Vec<str> = []
+    for location in std.json.decode<ReferencesReply>(reply)?.result {
+        let shown: str = location.uri.replace("file:///repo/", "")
+        found.push("$shown:${location.range.start.line + 1u32}:${location.range.start.character}")
+    }
+    std.text.join(found, " ")
+}
+
+/// Cuántos cambios hay en cada archivo y qué archivos se renombran.
+fn summary(reply: str) -> str fails { std.json.Bad } {
+    let found: Vec<str> = []
+    for change in std.json.decode<RenameReply>(reply)?.result.document_changes {
+        if change.text_document is .Some(document) {
+            let count: u64 = if change.edits is .Some(edits) { edits.len() } else { 0u64 }
+            found.push("${document.uri.replace("file:///repo/", "")}x$count")
+        }
+        if change.old_uri is .Some(old) {
+            let new_uri: str = change.new_uri ?? ""
+            found.push("${old.replace("file:///repo/", "")}>${new_uri.replace("file:///repo/", "")}")
+        }
+    }
+    std.text.join(found, " ")
+}
+
+test "referencias de una función de vars: solo los usos de esa función" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        let reply = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("log.info 'uso'", "log.in¦fo 'uso'"), "textDocument/references", ",\"context\":{\"includeDeclaration\":true}")?
+        assert references(reply)? == "Jenkinsfile:6:8 vars/deployApp.groovy:5:8 vars/deployApp.groovy:9:8 vars/log.groovy:1:4 vars/log.groovy:6:4"
+        let without = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("log.info 'uso'", "log.in¦fo 'uso'"), "textDocument/references", ",\"context\":{\"includeDeclaration\":false}")?
+        assert !references(without)?.contains("vars/log.groovy:1:4")
+    }
+}
+
+test "renombrar un archivo de vars cambia sus usos y el archivo" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        let reply = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("    deployApp(", "    depl¦oyApp("), "textDocument/rename", ",\"newName\":\"ship\"")?
+        assert summary(reply)? == "Jenkinsfilex2 vars/deployApp.groovy>vars/ship.groovy vars/deployApp.txt>vars/ship.txt"
+    }
+}
+
+test "renombrar una función de vars, una clase, un método y una variable local" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        let function = request_at(mut server, parser, "/repo/vars/log.groovy", LOG.replace("def info(", "def in¦fo("), "textDocument/rename", ",\"newName\":\"note\"")?
+        assert summary(function)? == "Jenkinsfilex1 vars/deployApp.groovyx2 vars/log.groovyx2"
+
+        let class = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("= Version.parse", "= Ver¦sion.parse"), "textDocument/rename", ",\"newName\":\"Release\"")?
+        // El import y el uso en cada script; la declaración, el constructor, el tipo y el `new` en la clase.
+        assert summary(class)? == "Jenkinsfilex2 src/org/acme/ci/Version.groovyx4 vars/deployApp.groovyx3 src/org/acme/ci/Version.groovy>src/org/acme/ci/Release.groovy"
+
+        let method = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("Version.parse", "Version.par¦se"), "textDocument/rename", ",\"newName\":\"from\"")?
+        assert summary(method)? == "Jenkinsfilex1 src/org/acme/ci/Version.groovyx1 vars/deployApp.groovyx1"
+
+        let field = request_at(mut server, parser, "/repo/src/org/acme/ci/Version.groovy", RELEASE_SRC.replace("final int major", "final int ma¦jor"), "textDocument/rename", ",\"newName\":\"mayor\"")?
+        // El campo y `this.major`, en la clase y desde fuera; el parámetro del constructor no.
+        assert summary(field)? == "Jenkinsfilex1 src/org/acme/ci/Version.groovyx2 vars/deployApp.groovyx1"
+
+        let local = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("def info =", "def in¦fo ="), "textDocument/rename", ",\"newName\":\"version\"")?
+        assert summary(local)? == "Jenkinsfilex2"
+
+        let parameter = request_at(mut server, parser, "/repo/vars/log.groovy", LOG.replace("info(message)", "info(mess¦age)"), "textDocument/rename", ",\"newName\":\"text\"")?
+        assert summary(parameter)? == "vars/log.groovyx2"
+    }
+}
+
+test "se niega a renombrar y dice por qué" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        let taken = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("    deployApp(", "    depl¦oyApp("), "textDocument/rename", ",\"newName\":\"log\"")?
+        assert taken.contains("ya existe vars/log.groovy")
+        let keyword = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("log.info 'uso'", "log.in¦fo 'uso'"), "textDocument/rename", ",\"newName\":\"def\"")?
+        assert keyword.contains("no sirve como nombre")
+        let step = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("echo 'log", "ec¦ho 'log"), "textDocument/rename", ",\"newName\":\"x\"")?
+        assert step.contains("los pasos de Jenkins no se renombran")
+        let used = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("def info =", "def in¦fo ="), "textDocument/rename", ",\"newName\":\"log\"")?
+        assert used.contains("ya se usa en este archivo")
+
+        std.sys.write_text("/repo/roto.jenkinsfile", "node {\n    log.info 'x\n}\n")?
+        let broken = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("log.info 'uso'", "lo¦g.info 'uso'"), "textDocument/rename", ",\"newName\":\"logger\"")?
+        assert broken.contains("\"error\"")
+        assert broken.contains("roto.jenkinsfile tiene errores de sintaxis")
+    }
+}
+
+test "se niega si un archivo abierto cambió en disco por fuera" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        open_file(mut server, parser, "/repo/vars/log.groovy", LOG)
+        std.sys.write_text("/repo/vars/log.groovy", "// cambiado por git\ndef info(String message) {\n}\n")?
+        let reply = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("log.info 'uso'", "log.in¦fo 'uso'"), "textDocument/rename", ",\"newName\":\"note\"")?
+        assert reply.contains("cambió en disco")
+    }
+}
+
+test "prepareRename marca la palabra, y nada sobre un paso" {
+    provide { Native, std.sys.MemFs } {
+        write_library()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOT)
+        let word = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("    deployApp(", "    depl¦oyApp("), "textDocument/prepareRename", "")?
+        assert word.contains("\"placeholder\":\"deployApp\"")
+        let step = request_at(mut server, parser, "/repo/Jenkinsfile", MAIN.replace("echo 'log", "ec¦ho 'log"), "textDocument/prepareRename", "")?
+        assert step.contains("\"result\":null")
+    }
+}

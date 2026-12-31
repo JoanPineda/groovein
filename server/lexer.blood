@@ -1,0 +1,452 @@
+/// Analizador léxico de Groovy. Es tolerante: nunca falla, anota problemas y sigue, porque en un
+/// editor el archivo está a medio escribir casi todo el tiempo.
+///
+/// El código dentro de `${...}` también se divide en tokens, con `level` mayor que cero, para que
+/// las variables usadas en un GString se puedan buscar y resaltar.
+namespace groovein
+
+/// Anidamiento máximo de interpolaciones; más adentro se tratan como texto.
+priv const MAX_NEST: u32 = 32
+
+/// Hasta dónde se busca el cierre de una cadena `/.../` antes de tratar la `/` como operador, y
+/// cuántas aperturas se revisan al buscar la pareja de un cierre. Sin estos topes un archivo raro
+/// tardaría un tiempo cuadrático.
+priv const MAX_SLASHY: u64 = 4_096
+priv const MAX_PAIR_DEPTH: u64 = 256
+
+/// Marca de "sin pareja" en la tabla de paréntesis, corchetes y llaves.
+priv const NONE: u64 = std.u64.MAX
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TokKind {
+    Word,
+    Number,
+    Str,
+    Comment,
+    Doc,
+    Open,
+    Close,
+    Punct,
+    Newline,
+    End,
+}
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: TokKind,
+    pub lo: u64,
+    pub hi: u64,
+    pub level: u32,
+}
+
+/// Error de escritura detectado en `[lo, hi)`.
+pub struct Problem {
+    pub lo: u64,
+    pub hi: u64,
+    pub message: str,
+}
+
+/// Tipos de cadena de Groovy.
+@derive(Copy, std.Eq)
+priv enum Quote {
+    Single,
+    Single3,
+    Double,
+    Double3,
+    Slashy,
+    Dollar,
+}
+
+priv struct Lexer {
+    priv toks: Vec<Tok>,
+    priv problems: Vec<Problem>,
+    priv i: u64 = 0,
+    priv level: u32 = 0,
+    /// El token anterior es un valor: una `/` después de él divide, no abre una cadena.
+    priv operand: bool = false,
+    priv open_level: u32 = 0,
+}
+
+/// Tokens y problemas de un texto completo.
+pub struct Lexed {
+    pub toks: Vec<Tok>,
+    pub problems: Vec<Problem>,
+    /// Para cada token, el índice del paréntesis, corchete o llave que hace pareja con él, o
+    /// `NONE`.
+    pub pairs: Vec<u64>,
+    /// Cuántas interpolaciones `${` quedaron abiertas al acabarse el texto.
+    pub open_level: u32,
+}
+
+pub fn lex(t: str) -> Lexed {
+    let lx: Lexer = Lexer { toks: [], problems: [] }
+    lex_code(mut lx, t, false)
+    let Lexer { toks, problems, open_level, .. } = move lx
+    let pairs: Vec<u64> = pair_brackets(t, toks, mut problems)
+    Lexed { toks, problems, pairs, open_level }
+}
+
+/// Texto de un token.
+priv fn text_of(t: str, k: Tok) -> view str from { t } {
+    t[k.lo..k.hi]
+}
+
+priv fn is_word_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == '$' || b >= 128
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_word_start(b) || std.text.is_ascii_digit(b)
+}
+
+/// Palabras tras las que empieza una expresión: `return /x/` abre una cadena, `total /x/` divide.
+priv fn expects_value(w: str) -> bool {
+    match w {
+        "return" | "in" | "case" | "assert" | "throw" | "else" | "do" | "instanceof" => true,
+        _ => false,
+    }
+}
+
+priv fn emit(mut lx: Lexer, kind: TokKind, lo: u64) {
+    let hi: u64 = lx.i
+    let level: u32 = lx.level
+    lx.toks.push(Tok { kind, lo, hi, level })
+}
+
+priv fn report(mut lx: Lexer, lo: u64, hi: u64, message: str) {
+    lx.problems.push(Problem { lo, hi, message: message.clone() })
+}
+
+/// Divide código hasta el final del texto o, con `inside`, hasta la `}` que cierra un `${`.
+priv fn lex_code(mut lx: Lexer, t: str, inside: bool) {
+    let n: u64 = t.len()
+    let opened: u64 = lx.i
+    let braces: u64 = 0
+    while lx.i < n {
+        let lo: u64 = lx.i
+        let b: u8 = t.byte(lo)
+        let nb: u8 = byte_or(t, lo + 1)
+        if b == '\n' {
+            lx.i += 1
+            emit(mut lx, .Newline, lo)
+            lx.operand = false
+        } else if b == ' ' || b == '\t' || b == '\r' || b == 12 {
+            lx.i += 1
+        } else if b == '\\' && (nb == '\n' || nb == '\r') {
+            // Línea continuada: ese salto no separa sentencias.
+            lx.i += if nb == '\r' && byte_or(t, lo + 2) == '\n' { 3u64 } else { 2u64 }
+        } else if (b == '/' && nb == '/') || (lo == 0 && b == '#' && nb == '!') {
+            while lx.i < n && t.byte(lx.i) != '\n' {
+                lx.i += 1
+            }
+            emit(mut lx, .Comment, lo)
+        } else if b == '/' && nb == '*' {
+            lex_block_comment(mut lx, t)
+        } else if b == '"' {
+            let q: Quote = if is_triple(t, lo) { .Double3 } else { .Double }
+            lex_quoted(mut lx, t, q)
+        } else if b == '\'' {
+            let q: Quote = if is_triple(t, lo) { .Single3 } else { .Single }
+            lex_quoted(mut lx, t, q)
+        } else if b == '/' && !lx.operand && closes_later(t, lo + 1, .Slashy) {
+            lex_quoted(mut lx, t, .Slashy)
+        } else if b == '$' && nb == '/' && !lx.operand && closes_later(t, lo + 2, .Dollar) {
+            lex_quoted(mut lx, t, .Dollar)
+        } else if is_word_start(b) {
+            lex_word(mut lx, t, true)
+        } else if std.text.is_ascii_digit(b) {
+            lex_number(mut lx, t)
+        } else if b == '(' || b == '[' || b == '{' {
+            if b == '{' {
+                braces += 1
+            }
+            lx.i += 1
+            emit(mut lx, .Open, lo)
+            lx.operand = false
+        } else if b == ')' || b == ']' || b == '}' {
+            lx.i += 1
+            if b == '}' {
+                if inside && braces == 0 {
+                    return
+                }
+                if braces > 0 {
+                    braces -= 1
+                }
+            }
+            emit(mut lx, .Close, lo)
+            lx.operand = true
+        } else {
+            lx.i += punct_width(b, nb, byte_or(t, lo + 2))
+            emit(mut lx, .Punct, lo)
+            // `i++ / 2` divide: `++` y `--` no cambian lo que había antes.
+            if !((b == '+' && nb == '+') || (b == '-' && nb == '-')) {
+                lx.operand = false
+            }
+        }
+    }
+    if inside {
+        if lx.level > lx.open_level {
+            lx.open_level = lx.level
+        }
+        report(mut lx, opened - 2, opened, "interpolación sin cerrar: falta '}'")
+    }
+}
+
+priv fn lex_block_comment(mut lx: Lexer, t: str) {
+    let n: u64 = t.len()
+    let lo: u64 = lx.i
+    // `/**/` es un comentario vacío, no documentación.
+    let is_doc: bool = byte_or(t, lo + 2) == '*' && byte_or(t, lo + 3) != '/'
+    let i: u64 = lo + 2
+    while i < n && !(t.byte(i) == '*' && byte_or(t, i + 1) == '/') {
+        i += 1
+    }
+    if i < n {
+        lx.i = i + 2
+    } else {
+        lx.i = n
+        report(mut lx, lo, lo + 2, "comentario sin cerrar: falta '*/'")
+    }
+    let kind: TokKind = if is_doc { .Doc } else { .Comment }
+    emit(mut lx, kind, lo)
+}
+
+/// Lee una palabra. Dentro de una cadena `$` separa variables (`"$a$b"`), así que no forma parte.
+priv fn lex_word(mut lx: Lexer, t: str, dollar: bool) {
+    let n: u64 = t.len()
+    let lo: u64 = lx.i
+    while lx.i < n {
+        let b: u8 = t.byte(lx.i)
+        if !is_word_byte(b) || (b == '$' && !dollar) {
+            break
+        }
+        lx.i += 1
+    }
+    emit(mut lx, .Word, lo)
+    lx.operand = !expects_value(t[lo..lx.i])
+}
+
+priv fn lex_number(mut lx: Lexer, t: str) {
+    let n: u64 = t.len()
+    let lo: u64 = lx.i
+    while lx.i < n {
+        let b: u8 = t.byte(lx.i)
+        // El punto sólo cuenta si sigue un dígito: `1..5` es un rango y `3.times` una llamada.
+        let inner: bool = b == '.' && std.text.is_ascii_digit(byte_or(t, lx.i + 1))
+        if !std.text.is_ascii_alnum(b) && b != '_' && !inner {
+            break
+        }
+        lx.i += 1
+    }
+    emit(mut lx, .Number, lo)
+    lx.operand = true
+}
+
+/// Ancho del operador que empieza con los bytes `a`, `b`, `c`.
+priv fn punct_width(a: u8, b: u8, c: u8) -> u64 {
+    if (a == '=' && b == '=' && (c == '=' || c == '~'))
+        || (a == '<' && b == '=' && c == '>')
+        || (a == '.' && b == '.' && (c == '.' || c == '<'))
+    {
+        return 3
+    }
+    let before_equals: bool = match a {
+        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' => true,
+        _ => false,
+    }
+    let assigns: bool = b == '=' && before_equals
+    let pair: bool = (a == '-' && b == '>')
+        || (a == '?' && (b == '.' || b == ':' || b == '='))
+        || (a == '*' && (b == '.' || b == '*'))
+        || (a == '.' && (b == '.' || b == '&' || b == '@'))
+        || (a == '=' && b == '~')
+        || (a == b && (a == ':' || a == '&' || a == '|' || a == '+' || a == '-'))
+    if assigns || pair { 2 } else { 1 }
+}
+
+priv fn is_triple(t: str, i: u64) -> bool {
+    let b: u8 = t.byte(i)
+    byte_or(t, i + 1) == b && byte_or(t, i + 2) == b
+}
+
+/// Ancho del cierre de `q` si está en `i`; 0 si no lo es.
+priv fn close_width(t: str, i: u64, q: Quote) -> u64 {
+    let b: u8 = t.byte(i)
+    match q {
+        .Single => if b == '\'' { 1 } else { 0 },
+        .Single3 => if b == '\'' && is_triple(t, i) { 3 } else { 0 },
+        .Double => if b == '"' { 1 } else { 0 },
+        .Double3 => if b == '"' && is_triple(t, i) { 3 } else { 0 },
+        .Slashy => if b == '/' { 1 } else { 0 },
+        .Dollar => if b == '/' && byte_or(t, i + 1) == '$' { 2 } else { 0 },
+    }
+}
+
+/// `true` si en `i` hay un escape de dos bytes para una cadena `q`.
+priv fn is_escape(t: str, i: u64, q: Quote) -> bool {
+    let b: u8 = t.byte(i)
+    let nb: u8 = byte_or(t, i + 1)
+    match q {
+        .Slashy => b == '\\' && nb == '/',
+        .Dollar => b == '$' && (nb == '$' || nb == '/'),
+        _ => b == '\\',
+    }
+}
+
+/// Una `/` sólo abre cadena si más adelante hay con qué cerrarla.
+priv fn closes_later(t: str, from: u64, q: Quote) -> bool {
+    let n: u64 = if t.len() - from > MAX_SLASHY { from + MAX_SLASHY } else { t.len() }
+    let i: u64 = from
+    while i < n {
+        if is_escape(t, i, q) {
+            i += 2
+        } else if close_width(t, i, q) > 0 {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn lex_quoted(mut lx: Lexer, t: str, q: Quote) {
+    let n: u64 = t.len()
+    let lo: u64 = lx.i
+    let open: u64 = match q {
+        .Single | .Double | .Slashy => 1,
+        .Dollar => 2,
+        .Single3 | .Double3 => 3,
+    }
+    let one_line: bool = q is .Single | .Double
+    let interpolates: bool = !(q is .Single | .Single3)
+    // El token va antes que los de su interpolación; su final se conoce al cerrar.
+    let slot: u64 = lx.toks.len()
+    lx.i = lo + open
+    emit(mut lx, .Str, lo)
+    let closed: bool = false
+    while lx.i < n {
+        let b: u8 = t.byte(lx.i)
+        if is_escape(t, lx.i, q) {
+            lx.i += 2
+            continue
+        }
+        let width: u64 = close_width(t, lx.i, q)
+        if width > 0 {
+            lx.i += width
+            closed = true
+            break
+        }
+        if one_line && b == '\n' {
+            break
+        }
+        if b == '$' && interpolates && lex_interpolation(mut lx, t) {
+            continue
+        }
+        lx.i += 1
+    }
+    if lx.i > n {
+        lx.i = n
+    }
+    let end: u64 = lx.i
+    lx.toks[slot].hi = end
+    lx.operand = true
+    if !closed {
+        report(mut lx, lo, lo + open, "cadena sin cerrar")
+    }
+}
+
+/// Lee `${codigo}` o `$nombre.propiedad` desde el `$`. Devuelve `false` si es un `$` suelto.
+priv fn lex_interpolation(mut lx: Lexer, t: str) -> bool {
+    let at: u64 = lx.i + 1
+    let b: u8 = byte_or(t, at)
+    if lx.level >= MAX_NEST {
+        return false
+    }
+    if b == '{' {
+        lx.level += 1
+        lx.i = at + 1
+        lx.operand = false
+        lex_code(mut lx, t, true)
+        lx.level -= 1
+        return true
+    }
+    if !is_word_start(b) || b == '$' {
+        return false
+    }
+    lx.level += 1
+    lx.i = at
+    lex_word(mut lx, t, false)
+    while byte_or(t, lx.i) == '.' && is_word_start(byte_or(t, lx.i + 1)) && byte_or(t, lx.i + 1) != '$' {
+        let dot: u64 = lx.i
+        lx.i += 1
+        emit(mut lx, .Punct, dot)
+        lex_word(mut lx, t, false)
+    }
+    lx.level -= 1
+    true
+}
+
+priv fn closes_bracket(open: u8, close: u8) -> bool {
+    (open == '(' && close == ')') || (open == '[' && close == ']') || (open == '{' && close == '}')
+}
+
+priv fn unclosed(t: str, k: Tok) -> Problem {
+    Problem { lo: k.lo, hi: k.hi, message: "'${text_of(t, k)}' sin cerrar" }
+}
+
+/// Posición en `open` de la apertura que corresponde a `k`, desde la más reciente.
+priv fn matching_open(t: str, toks: Vec<Tok>, open: Vec<u64>, k: Tok) -> Option<u64> {
+    let s: u64 = open.len()
+    let floor: u64 = if s > MAX_PAIR_DEPTH { s - MAX_PAIR_DEPTH } else { 0 }
+    while s > floor {
+        s -= 1
+        let o: Tok = toks[open[s]]
+        if o.level < k.level {
+            return .None
+        }
+        if closes_bracket(t.byte(o.lo), t.byte(k.lo)) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Empareja paréntesis, corchetes y llaves. El resultado da, para cada token, el índice de su
+/// pareja o `NONE`. Lo que quede sin pareja se agrega a `problems`.
+priv fn pair_brackets(t: str, toks: Vec<Tok>, mut problems: Vec<Problem>) -> Vec<u64> {
+    let pair: Vec<u64> = Vec.filled<u64>(toks.len(), NONE)
+    let open: Vec<u64> = []
+    for i in 0u64..toks.len() {
+        let k: Tok = toks[i]
+        if k.kind is .Open {
+            open.push(i)
+            continue
+        }
+        if !(k.kind is .Close) {
+            continue
+        }
+        // Lo abierto dentro de una interpolación que ya terminó no puede cerrarse aquí.
+        let keep: u64 = open.len()
+        while keep > 0 && toks[open[keep - 1]].level > k.level {
+            keep -= 1
+            problems.push(unclosed(t, toks[open[keep]]))
+        }
+        open.truncate(keep)
+        match matching_open(t, toks, open, k) {
+            .Some(slot) => {
+                for j in (slot + 1)..open.len() {
+                    problems.push(unclosed(t, toks[open[j]]))
+                }
+                let at: u64 = open[slot]
+                pair[i] = at
+                pair[at] = i
+                open.truncate(slot)
+            },
+            .None => problems.push(Problem { lo: k.lo, hi: k.hi, message: "'${text_of(t, k)}' de más: no hay nada que cerrar" }),
+        }
+    }
+    for at in open {
+        problems.push(unclosed(t, toks[at]))
+    }
+    pair
+}

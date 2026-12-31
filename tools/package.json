@@ -1,0 +1,8 @@
+{
+  "name": "groovein-tools",
+  "private": true,
+  "description": "Build tooling for the vendored tree-sitter-groovy grammar (not part of the server binary).",
+  "dependencies": {
+    "tree-sitter-cli": "^0.27.3"
+  }
+}

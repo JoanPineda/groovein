@@ -1,0 +1,193 @@
+/// Las variables locales y los parámetros de un archivo, y hasta dónde vale cada uno.
+namespace groovein
+
+/// Una declaración local. Los tres números son índices de tokens: el del nombre y el tramo donde
+/// vale.
+@derive(Copy)
+pub struct Local {
+    pub at: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+priv fn is_type_word(word: str) -> bool {
+    if word.is_empty() { return false }
+    if word.byte(0u64) >= 'A' && word.byte(0u64) <= 'Z' { return true }
+    match word {
+        "def" | "var" | "void" | "final" | "int" | "long" | "boolean" | "double" | "float" | "char" | "byte" | "short" => true,
+        _ => false,
+    }
+}
+
+priv fn is_control(word: str) -> bool {
+    match word {
+        "if" | "while" | "switch" | "synchronized" => true,
+        _ => false,
+    }
+}
+
+/// El token que cierra el bloque más interno que contiene a `k`, o el final.
+priv fn block_end(s: Source, open: Vec<u64>) -> u64 {
+    if open.is_empty() { return s.count() }
+    match s.pair(open[open.len() - 1u64]) {
+        .Some(close) => close,
+        .None => s.count(),
+    }
+}
+
+priv fn skip_lines(s: Source, k: u64) -> u64 {
+    let at: u64 = k
+    while s.is_kind(at, .Newline) || s.is_kind(at, .Comment) {
+        at += 1
+    }
+    at
+}
+
+/// Los nombres de los parámetros entre `from` y `to`: la última palabra de cada tramo antes de
+/// su `=`, de su `in` o de su `:`.
+priv fn names_between(s: Source, from: u64, to: u64) -> Vec<u64> {
+    let names: Vec<u64> = []
+    let name: Option<u64> = .None
+    let done: bool = false
+    let depth: u64 = 0
+    let angle: u64 = 0
+    let k: u64 = from
+    while k < to && k < s.count() {
+        if s.is_kind(k, .Open) {
+            depth += 1
+        } else if s.is_kind(k, .Close) {
+            if depth > 0 { depth -= 1 }
+        } else if s.is(k, "<") && !done {
+            angle += 1
+        } else if s.is(k, ">") && angle > 0 {
+            angle -= 1
+        } else if depth == 0 && angle == 0 && (s.is(k, ",") || s.is(k, ";")) {
+            if name is .Some(n) { names.push(n) }
+            name = .None
+            done = s.is(k, ";")
+        } else if depth == 0 && (s.is(k, "=") || s.is(k, ":") || s.is(k, "in")) {
+            done = true
+        } else if depth == 0 && angle == 0 && !done && s.is_kind(k, .Word) {
+            name = .Some(k)
+        }
+        k += 1
+    }
+    if name is .Some(n) { names.push(n) }
+    names
+}
+
+/// Todas las declaraciones locales. `class_bodies` son las llaves que abren el cuerpo de una
+/// clase: lo que se declara directamente ahí son campos, no variables locales.
+pub fn locals_of(s: Source, class_bodies: Vec<u64>) -> Vec<Local> {
+    let locals: Vec<Local> = []
+    // Las llaves abiertas en el punto que se está mirando.
+    let open: Vec<u64> = []
+    let k: u64 = 0
+    while k < s.count() {
+        if s.is(k, "{") {
+            open.push(k)
+            // `{ a, String b ->`
+            let at: u64 = skip_lines(s, k + 1u64)
+            let arrow: u64 = at
+            while arrow < s.count() && (s.is_kind(arrow, .Word) || s.is(arrow, ",") || s.is(arrow, ".")) {
+                arrow += 1
+            }
+            if arrow > at && s.is(arrow, "->") {
+                let end: u64 = s.pair(k) ?? s.count()
+                for name in names_between(s, at, arrow) {
+                    locals.push(Local { at: name, from: name, to: end })
+                }
+            }
+        } else if s.is(k, "}") {
+            if !open.is_empty() { let _ = open.pop() ?? 0u64 }
+        } else if s.is(k, "(") {
+            if s.pair(k) is .Some(close) {
+                let body: u64 = skip_lines(s, close + 1u64)
+                if s.is(body, "throws") {
+                    while body < s.count() && !s.is(body, "{") {
+                        body += 1
+                    }
+                }
+                let word: str = if k > 0 { s.word(k - 1u64) } else { "" }
+                // `nombre(...) {`, `catch (...) {` y `for (...) {` declaran lo que va dentro.
+                let declares: bool = k > 0 && s.is_kind(k - 1u64, .Word) && !is_control(word)
+                    && s.is(body, "{") && (word == "for" || word == "catch" || is_definition_name(s, k - 1u64))
+                if declares {
+                    let end: u64 = s.pair(body) ?? s.count()
+                    for name in names_between(s, k + 1u64, close) {
+                        locals.push(Local { at: name, from: name, to: end })
+                    }
+                    // Los tokens de la lista ya se vieron.
+                    k = close + 1u64
+                    continue
+                }
+            }
+        } else if s.is(k, "def") && s.is(k + 1u64, "(") {
+            if s.pair(k + 1u64) is .Some(close) {
+                let end: u64 = block_end(s, open)
+                for name in names_between(s, k + 2u64, close) {
+                    locals.push(Local { at: name, from: name, to: end })
+                }
+                k = close + 1u64
+                continue
+            }
+        } else if s.is_kind(k, .Word) && declares_variable(s, k) {
+            let in_class: bool = !open.is_empty() && class_bodies.contains(open[open.len() - 1u64])
+            if !in_class {
+                locals.push(Local { at: k, from: k, to: block_end(s, open) })
+            }
+        }
+        k += 1
+    }
+    locals
+}
+
+/// La palabra antes de un `(` es el nombre de una definición: `def x(`, `String x(`, o un
+/// constructor, que empieza en mayúscula al principio de una línea.
+priv fn is_definition_name(s: Source, k: u64) -> bool {
+    if k == 0 { return true }
+    if s.is_kind(k - 1u64, .Word) && is_type_word(s.word(k - 1u64)) { return true }
+    let word: str = s.word(k)
+    let capital: bool = !word.is_empty() && word.byte(0u64) >= 'A' && word.byte(0u64) <= 'Z'
+    capital && (s.is_kind(k - 1u64, .Newline) || s.is(k - 1u64, "{") || s.is(k - 1u64, "}"))
+}
+
+/// `def x`, `String x =`, `List<String> x`, `int[] x`.
+priv fn declares_variable(s: Source, k: u64) -> bool {
+    if k == 0 { return false }
+    let before: u64 = k - 1u64
+    let typed: bool = s.is_kind(before, .Word) && is_type_word(s.word(before))
+        || (s.is(before, ">") || s.is(before, "]")) && s.is_kind(k + 1u64, .Word) == false
+    if !typed { return false }
+    let next: u64 = k + 1u64
+    if !(next >= s.count() || s.is(next, "=") || s.is_kind(next, .Newline) || s.is(next, ";") || s.is(next, ",") || s.is(next, "}") || s.is_kind(next, .Comment)) {
+        return false
+    }
+    // `new Foo` o `return X y` no declaran; `def`, un tipo al principio o tras `final` sí.
+    let start: u64 = before
+    while start > 0 && (s.is(start, ">") || s.is(start, "]") || s.is(start, "[") || s.is(start, "<") || s.is(start, ",") || s.is(start, ".") || s.is_kind(start, .Word) && is_type_word(s.word(start))) {
+        start -= 1
+    }
+    start == 0 || s.is_kind(start, .Newline) || s.is(start, "{") || s.is(start, ";") || s.is(start, "(") || s.is(start, "->") || s.is_kind(start, .Comment) || s.is_kind(start, .Doc) || s.is(start, "private") || s.is(start, "@")
+}
+
+/// Todas las variables locales y parámetros de un archivo.
+pub fn locals_in(s: Source) -> Vec<Local> {
+    let class_bodies: Vec<u64> = []
+    for class in classes_of(s) {
+        if class.body_lo > 0 {
+            if s.at(class.body_lo - 1u64) is .Some(open) { class_bodies.push(open) }
+        }
+    }
+    locals_of(s, class_bodies)
+}
+
+/// El token que declara lo que nombra el token `k`, si es algo local.
+pub fn local_at(s: Source, locals: Vec<Local>, k: u64) -> Option<u64> {
+    let name: str = s.word(k)
+    let best: Option<u64> = .None
+    for local in locals {
+        if local.from <= k && k <= local.to && s.word(local.at) == name { best = .Some(local.at) }
+    }
+    best
+}

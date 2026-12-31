@@ -1,0 +1,206 @@
+/// Las librerías compartidas conocidas y lo que declaran sus archivos de `vars/`.
+namespace groovein
+
+/// Cuántas carpetas hacia arriba se busca `vars/` desde un archivo abierto.
+priv const MAX_ANCESTORS: u64 = 32
+
+/// Cuántas carpetas de `src/` se recorren como mucho.
+priv const MAX_DIRS: u64 = 2_000
+
+pub struct VarFile {
+    pub name: str,
+    pub path: str,
+    /// El texto que se analizó, para no repetir el trabajo si no cambió.
+    pub text: str,
+    /// El contenido de `vars/nombre.txt`.
+    pub help: str,
+    pub functions: Vec<Function>,
+}
+
+/// Un archivo de `src/`.
+pub struct SourceFile {
+    pub path: str,
+    pub text: str,
+    pub package_name: str,
+    pub classes: Vec<Class>,
+}
+
+pub struct Index {
+    priv roots: Vec<str>,
+    pub vars: Vec<VarFile>,
+    pub sources: Vec<SourceFile>,
+}
+
+pub fn Index.new() -> Index {
+    Index { roots: [], vars: [], sources: [] }
+}
+
+/// Las carpetas de las librerías conocidas.
+pub fn Index.libraries(index: Index) -> Vec<str> {
+    index.roots.clone()
+}
+
+/// Lee todo lo que hay en `src/` de cada librería.
+priv fn Index.refresh_sources(mut index: Index, open: Map<str, str>) needs { std.sys.Fs } {
+    let cache: Map<str, SourceFile> = Map.new<str, SourceFile>()
+    let previous: Vec<SourceFile> = std.mem.take(mut index.sources)
+    while !previous.is_empty() {
+        let file: SourceFile = try { previous.pop()? } catch { NotFound { .. } => break }
+        cache.insert(file.path.clone(), move file)
+    }
+    let found: Vec<SourceFile> = []
+    for root in index.roots {
+        for path in groovy_files_under(std.path.join(root, "src")) {
+            let text: str = match open.lookup(path) {
+                .Some(edited) => edited,
+                .None => read_or_empty(path),
+            }
+            if cache.remove(path) is .Some(old) {
+                if old.text == text {
+                    found.push(old)
+                    continue
+                }
+            }
+            let s: Source = Source.new(text)
+            found.push(SourceFile { path: path.clone(), text, package_name: package_of(s), classes: classes_of(s) })
+        }
+    }
+    index.sources = found
+}
+
+/// Los archivos `.groovy` bajo `dir`, ordenados.
+priv fn groovy_files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let pending: Vec<str> = [dir.clone()]
+    let visited: u64 = 0
+    while !pending.is_empty() && visited < MAX_DIRS {
+        let next: str = try { pending.pop()? } catch { NotFound { .. } => break }
+        visited += 1
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(next)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for entry in entries {
+            let path: str = std.path.join(next, entry.name)
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") { pending.push(path) }
+            } else if entry.name.ends_with(".groovy") {
+                found.push(path)
+            }
+        }
+    }
+    found.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    found
+}
+
+/// Agrega `root` si es una librería (tiene `vars/`). Devuelve si lo es.
+pub fn Index.add_root(mut index: Index, root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return false }
+    let clean: str = std.path.normalize(root)
+    let has_vars: bool = std.sys.Fs.exists(std.path.join(clean, "vars")) ?? false
+    if !has_vars { return false }
+    if !index.roots.contains(clean) { index.roots.push(clean) }
+    true
+}
+
+/// Una carpeta abierta en el editor: es una librería o contiene varias.
+pub fn Index.add_workspace(mut index: Index, folder: str) needs { std.sys.Fs } {
+    if index.add_root(folder) { return }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(folder)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") {
+            let _ = index.add_root(std.path.join(folder, entry.name))
+        }
+    }
+}
+
+/// Busca la librería a la que pertenece un archivo, subiendo por sus carpetas.
+pub fn Index.add_ancestor(mut index: Index, path: str) needs { std.sys.Fs } {
+    let dir: str = path.clone()
+    for _ in 0u64..MAX_ANCESTORS {
+        let parent: str = try { std.path.parent(dir)? } catch { NotFound { .. } => return }
+        if parent == dir || parent.is_empty() { return }
+        if index.add_root(parent) { return }
+        dir = parent
+    }
+}
+
+/// Vuelve a mirar el disco. Los archivos abiertos en el editor (`open`, por ruta) ganan.
+pub fn Index.refresh(mut index: Index, parser: Parser, open: Map<str, str>) needs { std.sys.Fs, Native } {
+    let cache: Map<str, VarFile> = Map.new<str, VarFile>()
+    let previous: Vec<VarFile> = std.mem.take(mut index.vars)
+    while !previous.is_empty() {
+        let file: VarFile = try { previous.pop()? } catch { NotFound { .. } => break }
+        cache.insert(file.path.clone(), move file)
+    }
+    let found: Vec<VarFile> = []
+    let seen: Set<str> = Set.new<str>()
+    for root in index.roots {
+        let dir: str = std.path.join(root, "vars")
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let names: Vec<str> = []
+        for entry in entries {
+            if !(entry.kind is .Dir) && entry.name.ends_with(".groovy") { names.push(entry.name.clone()) }
+        }
+        names.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+        for file_name in names {
+            let name: str = file_name[0..file_name.len() - 7u64].clone()
+            // Con dos librerías que declaran lo mismo gana la primera.
+            if name.is_empty() || !seen.insert(name.clone()) { continue }
+            let path: str = std.path.join(dir, file_name)
+            let text: str = match open.lookup(path) {
+                .Some(edited) => edited,
+                .None => read_or_empty(path),
+            }
+            let help: str = read_or_empty(std.path.join(dir, "$name.txt"))
+            if cache.remove(path) is .Some(old) {
+                if old.text == text {
+                    let same: VarFile = old
+                    same.help = help
+                    found.push(same)
+                    continue
+                }
+            }
+            let functions: Vec<Function> = functions_of(parser, text)
+            found.push(VarFile { name, path, text, help, functions })
+        }
+    }
+    index.vars = found
+    index.refresh_sources(open)
+}
+
+/// Las funciones de un texto. Si tree-sitter falla, quedan las que se ven en los tokens.
+pub fn functions_of(parser: Parser, text: str) -> Vec<Function> needs { Native } {
+    let tree: Tree = try {
+        parser.parse(text)?
+    } catch {
+        ParseFailed { .. } => Tree { nodes: [] },
+    }
+    outline(Source.new(text), tree)
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => "",
+        std.sys.IoError { .. } => "",
+    }
+    text
+}
+
+pub fn Index.find(index: Index, name: str) -> Option<u64> {
+    for i in 0u64..index.vars.len() {
+        if index.vars[i].name == name { return .Some(i) }
+    }
+    .None
+}

@@ -1,0 +1,14 @@
+@Library('acme') _
+
+node {
+    stage('a medias') {
+        log.
+        sh 'make'
+    }
+    stage('sin cerrar') {
+        echo "hola
+    }
+}
+
+def ayuda() {
+    deployApp(name: 'catalogo',

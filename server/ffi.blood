@@ -1,0 +1,41 @@
+/// Los únicos cruces a C del paquete: el shim `c/groovy_shim.c`.
+///
+/// El shim es dueño de todos los objetos de tree-sitter. Aquí solo cruzan un puntero opaco,
+/// bytes y nodos hechos de enteros. Las operaciones son `priv`: solo `Parser` (tree.blood) llama
+/// a C.
+namespace groovein
+
+/// Un nodo del árbol. Debe coincidir campo por campo con `groovein_node` del shim.
+@derive(Copy) @repr(C)
+pub struct Node {
+    pub kind: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub parent: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub field: u32,
+    pub flags: u32,
+}
+
+// Deben coincidir con las constantes del shim.
+priv const NO_NODE: u32 = std.u32.MAX
+
+priv const KIND_ERROR: u32 = 2u32
+priv const KIND_SOURCE_FILE: u32 = 3u32
+priv const KIND_FUNCTION_DEFINITION: u32 = 4u32
+priv const KIND_FUNCTION_DECLARATION: u32 = 5u32
+
+priv const FIELD_FUNCTION: u32 = 2u32
+
+priv const FLAG_ERROR: u32 = 2u32
+priv const FLAG_MISSING: u32 = 4u32
+priv const FLAG_HAS_ERROR: u32 = 16u32
+
+pub extern service Native {
+    priv fn ctx_new() -> Option<std.ffi.MutPtr<u8>> = "groovein_new"
+    priv fn ctx_free(ctx: std.ffi.MutPtr<u8>) = "groovein_free"
+    priv fn parse(ctx: std.ffi.MutPtr<u8>, src: [u8]) -> i32 = "groovein_parse"
+    priv fn node_count(ctx: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "groovein_node_count"
+    priv fn copy_nodes(ctx: std.ffi.MutPtr<u8>, mut out: [Node]) -> std.ffi.CSize = "groovein_copy_nodes"
+}

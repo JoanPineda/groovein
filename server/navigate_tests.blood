@@ -1,0 +1,177 @@
+/// Ir a la definición, pasar el cursor y ayuda de firma contra `tests/acme`, con mensajes LSP.
+namespace groovein
+
+@derive(std.Json)
+struct DefinitionReply {
+    pub result: Vec<Location>,
+}
+
+@derive(std.Json)
+struct HoverReply {
+    pub result: Option<Hover>,
+}
+
+@derive(std.Json)
+struct SignatureReply {
+    pub result: Option<SignatureHelp>,
+}
+
+const ACME: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"initializationOptions\":{\"libraryPaths\":[\"tests/acme\"]},\"capabilities\":{}}}"
+
+const PIPELINE: str = "file:///nada/Jenkinsfile"
+
+/// Abre `marked` sin la marca `¦` y pregunta `method` donde estaba.
+fn ask(mut server: Server, parser: Parser, uri: str, marked: str, method: str) -> str needs { std.sys.Fs, Native } fails { NotFound } {
+    let at: u64 = marked.find("¦")?
+    let text: str = marked.replace("¦", "")
+    let item: str = std.json.encode<DocumentItem>(DocumentItem { uri: uri.clone(), version: 1, text: text.clone() })
+    let _ = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$item}}")
+    let where: str = std.json.encode<Position>(LineIndex.build(text).position(text, at))
+    let replies: Vec<str> = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$where}}")
+    assert replies.len() == 1
+    replies[0].clone()
+}
+
+/// `archivo:línea` de cada definición, con la línea contada desde 1.
+fn where_is(reply: str) -> str fails { std.json.Bad } {
+    let found: Vec<str> = []
+    for location in std.json.decode<DefinitionReply>(reply)?.result {
+        let parts: Vec<str> = location.uri.split("tests/acme/")
+        found.push("${parts[parts.len() - 1u64]}:${location.range.start.line + 1u32}")
+    }
+    std.text.join(found, ",")
+}
+
+/// La línea (desde 1) de `file` donde aparece `text` por primera vez.
+fn line_of(file: str, text: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let content: str = std.sys.Fs.read_text("tests/acme/$file")?
+    let at: u64 = content.find(text)?
+    LineIndex.build(content).line_of(at) + 1u64
+}
+
+fn expect(file: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    "$file:${line_of(file, text)?}"
+}
+
+const DOCKER: str = "src/org/acme/ci/Docker.groovy"
+const VERSION: str = "src/org/acme/ci/Version.groovy"
+
+test "definición de vars, clases importadas y sus miembros" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ACME)
+        let head: str = "import org.acme.ci.Docker\nimport org.acme.ci.Version\n"
+        let cases: Vec<str> = [
+            "depl¦oyApp(name: 'x')\n", expect("vars/deployApp.groovy", "def call(")?,
+            "deployApp.roll¦back('x')\n", expect("vars/deployApp.groovy", "def rollback(")?,
+            "log.in¦fo 'x'\n", expect("vars/log.groovy", "def info(")?,
+            "lo¦g.info 'x'\n", "vars/log.groovy:1",
+            "${head}def v = Ver¦sion.parse('1')\n", expect(VERSION, "class Version")?,
+            "${head}def v = Version.pa¦rse('1')\n", expect(VERSION, "static Version parse")?,
+            "${head}def d = new Doc¦ker(this)\n", expect(DOCKER, "Docker(def steps)")?,
+            "${head}def docker = new Docker(this)\ndocker.pu¦sh('a')\n", expect(DOCKER, "void push(")?,
+            "${head}Docker d = new Docker(this)\nd.bu¦ild('a')\n", expect(DOCKER, "void build(")?,
+            "import org.acme.ci.Ver¦sion\n", expect(VERSION, "class Version")?,
+            "def v = new org.acme.ci.Doc¦ker(this)\n", expect(DOCKER, "Docker(def steps)")?,
+            // Sin import no se adivina.
+            "def v = Vers¦ion.parse('1')\n", "",
+            "desco¦nocido()\n", "",
+        ]
+        let wrong: Vec<str> = []
+        for i in 0u64..cases.len() / 2u64 {
+            let got: str = where_is(ask(mut server, parser, PIPELINE, cases[i * 2u64], "textDocument/definition")?)?
+            if got != cases[i * 2u64 + 1u64] { wrong.push("${cases[i * 2u64]} => [$got], se esperaba [${cases[i * 2u64 + 1u64]}]") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "una función del propio Jenkinsfile gana a lo demás" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ACME)
+        let reply = ask(mut server, parser, PIPELINE, "def notifyTeam() {\n}\nnotify¦Team()\n", "textDocument/definition")?
+        assert where_is(reply)? == "file:///nada/Jenkinsfile:1"
+    }
+}
+
+test "pasar el cursor muestra la firma y la ayuda" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ACME)
+        let call = std.json.decode<HoverReply>(ask(mut server, parser, PIPELINE, "deploy¦App()\n", "textDocument/hover")?)?
+        let assert .Some(shown) = call.result
+        assert shown.contents.value.contains("deployApp(Map args = [:])")
+        assert shown.contents.value.contains("Despliega una aplicación.")
+
+        let notify = std.json.decode<HoverReply>(ask(mut server, parser, PIPELINE, "notify¦Team()\n", "textDocument/hover")?)?
+        let assert .Some(help) = notify.result
+        let text = std.sys.Fs.read_text("tests/acme/vars/notifyTeam.txt")?
+        assert help.contents.value.contains(text.trim().split("\n")[0])
+
+        let parse = std.json.decode<HoverReply>(ask(mut server, parser, PIPELINE, "import org.acme.ci.Version\nVersion.par¦se('1')\n", "textDocument/hover")?)?
+        let assert .Some(method) = parse.result
+        assert method.contents.value.contains("static Version parse(")
+
+        let nothing = std.json.decode<HoverReply>(ask(mut server, parser, PIPELINE, "echo 'ho¦la'\n", "textDocument/hover")?)?
+        assert nothing.result.is_none()
+    }
+}
+
+test "ayuda de firma mientras se escriben los argumentos" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ACME)
+        let reply = std.json.decode<SignatureReply>(ask(mut server, parser, PIPELINE, "log.fail('x', ¦\n", "textDocument/signatureHelp")?)?
+        let assert .Some(help) = reply.result
+        assert help.signatures.len() == 1
+        assert help.signatures[0].label == "fail(String message, int code = 1)"
+        assert help.signatures[0].parameters[1].label == "int code = 1"
+        assert help.active_parameter == 1u32
+
+        let call = std.json.decode<SignatureReply>(ask(mut server, parser, PIPELINE, "rollbackAll()\ndeployApp(¦)\n", "textDocument/signatureHelp")?)?
+        let assert .Some(main_call) = call.result
+        assert main_call.signatures[0].label == "deployApp(Map args = [:])"
+
+        let outside = std.json.decode<SignatureReply>(ask(mut server, parser, PIPELINE, "echo(1)¦\n", "textDocument/signatureHelp")?)?
+        assert outside.result.is_none()
+    }
+}
+
+test "dentro de src se resuelven los miembros propios y las clases del mismo paquete" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ACME)
+        let uri: str = "file:///nada/src/org/acme/ci/Otro.groovy"
+        let text: str = "package org.acme.ci\n\nclass Otro {\n    String nombre\n    Version v\n\n    void uno() {\n        do¦s()\n    }\n    void dos() {\n    }\n}\n"
+        assert where_is(ask(mut server, parser, uri, text, "textDocument/definition")?)? == "file:///nada/src/org/acme/ci/Otro.groovy:10"
+        let same_package: str = "package org.acme.ci\n\nclass Otro {\n    def a = Vers¦ion.parse('1')\n}\n"
+        assert where_is(ask(mut server, parser, uri, same_package, "textDocument/definition")?)? == expect(VERSION, "class Version")?
+    }
+}
+
+test "las clases de la librería de ejemplo se leen completas" {
+    provide { Native, std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/acme/src/org/acme/ci/Version.groovy")?
+        let source = Source.new(text)
+        assert package_of(source) == "org.acme.ci"
+        let classes = classes_of(source)
+        let names: Vec<str> = []
+        for class in classes {
+            for member in class.members {
+                names.push("${class.name}.${member.name}")
+            }
+        }
+        assert std.text.join(names, " ") == "Version.major Version.minor Version.patch Version.Version Version.parse Version.bump Version.toString Level.MAJOR Level.MINOR Level.PATCH"
+    }
+}

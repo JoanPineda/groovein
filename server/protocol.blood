@@ -1,0 +1,178 @@
+/// Los mensajes de LSP que usa el servidor.
+namespace groovein
+
+/// Un mensaje entrante. `id` y `params` quedan como texto JSON: `id` se devuelve tal cual, y
+/// vacío significa que no venía (es una notificación).
+@derive(std.Json)
+pub struct Incoming {
+    @std.Json(raw: true, omit_empty: true) pub id: str,
+    @std.Json(omit_empty: true) pub method: str = "",
+    @std.Json(raw: true, omit_empty: true) pub params: str,
+}
+
+@derive(std.Json)
+pub struct DocumentItem {
+    pub uri: str,
+    pub version: i64 = 0,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct DocumentId {
+    pub uri: str,
+    pub version: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ContentChange {
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct DidOpenParams {
+    @std.Json(rename: "textDocument") pub text_document: DocumentItem,
+}
+
+@derive(std.Json)
+pub struct DidChangeParams {
+    @std.Json(rename: "textDocument") pub text_document: DocumentId,
+    @std.Json(rename: "contentChanges") pub content_changes: Vec<ContentChange>,
+}
+
+@derive(std.Json)
+pub struct DidCloseParams {
+    @std.Json(rename: "textDocument") pub text_document: DocumentId,
+}
+
+@derive(std.Json)
+pub struct PositionParams {
+    @std.Json(rename: "textDocument") pub text_document: DocumentId,
+    pub position: Position,
+}
+
+@derive(std.Json)
+pub struct WorkspaceFolder {
+    pub uri: str,
+}
+
+@derive(std.Json)
+pub struct ItemCapability {
+    @std.Json(rename: "snippetSupport") pub snippet_support: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct CompletionCapability {
+    @std.Json(rename: "completionItem") pub completion_item: Option<ItemCapability>,
+}
+
+@derive(std.Json)
+pub struct DocumentCapability {
+    pub completion: Option<CompletionCapability>,
+}
+
+@derive(std.Json)
+pub struct EditCapability {
+    @std.Json(rename: "documentChanges") pub document_changes: Option<bool>,
+    @std.Json(rename: "resourceOperations") pub resource_operations: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct WorkspaceCapability {
+    @std.Json(rename: "workspaceEdit") pub workspace_edit: Option<EditCapability>,
+}
+
+@derive(std.Json)
+pub struct ClientCapabilities {
+    @std.Json(rename: "textDocument") pub text_document: Option<DocumentCapability>,
+    pub workspace: Option<WorkspaceCapability>,
+}
+
+@derive(std.Json)
+pub struct ReferenceContext {
+    @std.Json(rename: "includeDeclaration") pub include_declaration: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct ReferenceParams {
+    pub context: Option<ReferenceContext>,
+}
+
+@derive(std.Json)
+pub struct RenameParams {
+    @std.Json(rename: "newName") pub new_name: str,
+}
+
+@derive(std.Json)
+pub struct DidSaveParams {
+    @std.Json(rename: "textDocument") pub text_document: DocumentId,
+}
+
+@derive(std.Json)
+pub struct Options {
+    /// Carpetas de librerías compartidas que no están en el espacio de trabajo.
+    @std.Json(rename: "libraryPaths") pub library_paths: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct InitializeParams {
+    @std.Json(rename: "rootUri") pub root_uri: Option<str>,
+    @std.Json(rename: "workspaceFolders") pub workspace_folders: Option<Vec<WorkspaceFolder>>,
+    @std.Json(rename: "initializationOptions") pub options: Option<Options>,
+    pub capabilities: Option<ClientCapabilities>,
+}
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: u32,
+    pub source: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct PublishDiagnostics {
+    pub uri: str,
+    pub diagnostics: Vec<Diagnostic>,
+    pub version: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub code: i64,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct LogMessage {
+    @std.Json(rename: "type") pub kind: u32,
+    pub message: str,
+}
+
+pub const ERR_PARSE: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+/// La petición se entendió pero no se puede cumplir (LSP 3.17).
+pub const ERR_REQUEST_FAILED: i64 = -32803
+pub const ERR_NOT_INITIALIZED: i64 = -32002
+
+/// Respuesta correcta. `id` y `result` ya son JSON.
+pub fn reply(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+pub fn error_reply(id: str, code: i64, message: str) -> str {
+    let error: str = std.json.encode<ErrorBody>(ErrorBody { code, message: message.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$error}"
+}
+
+/// Notificación del servidor al editor. `params` ya es JSON.
+pub fn notification(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}"
+}
+
+/// Un aviso que el editor guarda en su bitácora del servidor.
+pub fn log_message(message: str) -> str {
+    let params: str = std.json.encode<LogMessage>(LogMessage { kind: 1u32, message: message.clone() })
+    notification("window/logMessage", params)
+}

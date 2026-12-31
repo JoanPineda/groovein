@@ -1,0 +1,342 @@
+/// El estado de una sesión: los archivos abiertos, las librerías conocidas y qué se contesta a
+/// cada mensaje.
+///
+/// No usa la entrada ni la salida: recibe el cuerpo de un mensaje y devuelve los que hay que
+/// mandar. Así las pruebas le pueden hablar sin un proceso aparte.
+namespace groovein
+
+/// Más problemas que estos en un archivo no le sirven a nadie.
+priv const MAX_DIAGNOSTICS: u64 = 100
+
+priv const INITIALIZE_RESULT: str = "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\"(\"]},\"definitionProvider\":true,\"hoverProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"groovein\",\"version\":\"0.1.0\"}}"
+
+pub struct Server {
+    /// El texto de los archivos abiertos, por ruta.
+    priv docs: Map<str, str>,
+    /// Lo que había en disco cuando se abrieron o guardaron, para notar cambios por fuera.
+    priv disk: Map<str, str>,
+    priv folders: Vec<str>,
+    priv index: Index,
+    priv snippets: bool = false,
+    priv document_changes: bool = false,
+    priv file_renames: bool = false,
+    priv initialized: bool = false,
+    priv shutting_down: bool = false,
+    priv exit: Option<u8> = .None,
+}
+
+pub fn Server.new() -> Server {
+    Server { docs: Map.new<str, str>(), disk: Map.new<str, str>(), folders: [], index: Index.new() }
+}
+
+/// El código de salida, una vez que llegó `exit`.
+pub fn Server.exit_code(s: Server) -> Option<u8> {
+    s.exit
+}
+
+/// Atiende un mensaje y devuelve los que hay que mandar, en orden.
+pub fn Server.handle(mut s: Server, parser: Parser, body: str) -> Vec<str> needs { std.sys.Fs, Native } {
+    let message: Incoming = try {
+        std.json.decode<Incoming>(body)?
+    } catch {
+        std.json.Bad { .. } => return [error_reply("null", ERR_PARSE, "el mensaje no es JSON válido")],
+    }
+    // Sin método es la respuesta a algo que mandamos; no mandamos peticiones.
+    if message.method == "" {
+        return []
+    }
+    if message.id == "" {
+        return s.notified(message.method, message.params)
+    }
+    [s.requested(parser, message.id, message.method, message.params)]
+}
+
+priv fn is_about_position(method: str) -> bool {
+    match method {
+        "textDocument/completion" | "textDocument/definition" | "textDocument/hover" | "textDocument/signatureHelp" | "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" => true,
+        _ => false,
+    }
+}
+
+priv fn Server.requested(mut s: Server, parser: Parser, id: str, method: str, params: str) -> str needs { std.sys.Fs, Native } {
+    if method == "initialize" {
+        if s.initialized {
+            return error_reply(id, ERR_INVALID_REQUEST, "initialize ya se había hecho")
+        }
+        s.initialized = true
+        s.configure(params)
+        return reply(id, INITIALIZE_RESULT)
+    }
+    if !s.initialized {
+        return error_reply(id, ERR_NOT_INITIALIZED, "falta initialize")
+    }
+    if s.shutting_down {
+        return error_reply(id, ERR_INVALID_REQUEST, "el servidor se está cerrando")
+    }
+    if method == "shutdown" {
+        s.shutting_down = true
+        return reply(id, "null")
+    }
+    if !is_about_position(method) {
+        return error_reply(id, ERR_METHOD_NOT_FOUND, "método no soportado: $method")
+    }
+    let at: PositionParams = try {
+        std.json.decode<PositionParams>(params)?
+    } catch {
+        std.json.Bad { .. } => return error_reply(id, ERR_INVALID_PARAMS, "parámetros que no entiendo"),
+    }
+    let result: str = try {
+        s.about(parser, method, path_of(at.text_document.uri), at.position, params)?
+    } catch {
+        Refused { reason } => return error_reply(id, ERR_REQUEST_FAILED, reason),
+    }
+    reply(id, result)
+}
+
+/// Lee de `initialize` las carpetas abiertas, las librerías configuradas y lo que sabe hacer el
+/// editor. Unos parámetros raros no impiden arrancar.
+priv fn Server.configure(mut s: Server, params: str) needs { std.sys.Fs } {
+    let init: InitializeParams = try {
+        std.json.decode<InitializeParams>(params)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    if init.workspace_folders is .Some(folders) {
+        for folder in folders {
+            s.folders.push(path_of(folder.uri))
+        }
+    } else if init.root_uri is .Some(root) {
+        s.folders.push(path_of(root))
+    }
+    if init.options is .Some(options) {
+        if options.library_paths is .Some(paths) {
+            for path in paths {
+                let wanted: str = path_of(path)
+                // Una ruta relativa lo es al proyecto abierto.
+                if wanted.starts_with("/") || s.folders.is_empty() {
+                    let _ = s.index.add_root(wanted)
+                } else {
+                    let _ = s.index.add_root(std.path.normalize(std.path.join(s.folders[0], wanted)))
+                }
+            }
+        }
+    }
+    for folder in s.folders {
+        s.index.add_workspace(folder)
+    }
+    if init.capabilities is .Some(capabilities) {
+        if capabilities.text_document is .Some(document) {
+            if document.completion is .Some(completion) {
+                if completion.completion_item is .Some(item) {
+                    s.snippets = item.snippet_support ?? false
+                }
+            }
+        }
+        if capabilities.workspace is .Some(workspace) {
+            if workspace.workspace_edit is .Some(edit) {
+                s.document_changes = edit.document_changes ?? false
+                if edit.resource_operations is .Some(operations) {
+                    // Quien anuncia operaciones sobre archivos entiende `documentChanges`, aunque
+                    // no lo diga aparte: Neovim 0.9 lo hace así.
+                    if !operations.is_empty() { s.document_changes = true }
+                    s.file_renames = operations.contains("rename")
+                }
+            }
+        }
+    }
+}
+
+/// Contesta una pregunta sobre una posición de un archivo abierto. Devuelve el resultado en JSON.
+priv fn Server.about(mut s: Server, parser: Parser, method: str, path: str, position: Position, params: str) -> str needs { std.sys.Fs, Native } fails { Refused } {
+    let .Some(text) = s.docs.lookup(path) else { return "null" }
+    s.index.refresh(parser, s.docs)
+    let offset: u64 = LineIndex.build(text).offset(text, position)
+    if method == "textDocument/completion" {
+        let items: Vec<CompletionItem> = suggestions(s.index, context_at(text, offset), Source.new(text), s.snippets)
+        return std.json.encode<Vec<CompletionItem>>(items)
+    }
+    let functions: Vec<Function> = functions_of(parser, text)
+    let here: Here = Here { path: path.clone(), source: Source.new(text) }
+    if method == "textDocument/signatureHelp" {
+        return std.json.encode<Option<SignatureHelp>>(signature_help(s.index, here, functions, offset))
+    }
+    let symbols: Vec<Symbol> = symbols_at(s.index, here, functions, offset)
+    if method == "textDocument/definition" {
+        return std.json.encode<Vec<Location>>(locations(symbols))
+    }
+    if method == "textDocument/hover" {
+        return std.json.encode<Option<Hover>>(hover(symbols))
+    }
+    let .Some(found) = target_of(symbols) else {
+        if method == "textDocument/rename" { fail Refused { reason: "aquí no hay nada que se pueda renombrar" } }
+        return if method == "textDocument/references" { "[]" } else { "null" }
+    }
+    let target: Target = as_var(s.index, move found)
+    if method == "textDocument/prepareRename" {
+        let .Some(k) = word_at(here.source, offset) else { return "null" }
+        if target.kind is .Step || target.name == "call" { return "null" }
+        let tok: Tok = here.source.lexed.toks[k]
+        let range: Range = LineIndex.build(text).range(text, tok.lo, tok.hi)
+        return std.json.encode<Placeholder>(Placeholder { range, placeholder: target.name.clone() })
+    }
+    // Los pasos de Jenkins están en todas partes; no se listan sus usos.
+    if target.kind is .Step && method == "textDocument/references" { return "[]" }
+    let folders: Vec<str> = s.index.libraries()
+    for folder in s.folders {
+        if !folders.contains(folder) { folders.push(folder.clone()) }
+    }
+    let scope: Scope = scope_files(folders, s.docs, target.name)
+    if method == "textDocument/references" {
+        let hits: Vec<Hit> = occurrences(s.index, parser, target, scope.files)
+        return std.json.encode<Vec<Location>>(hit_locations(scope.files, hits, symbols, wants_declaration(params)))
+    }
+    s.rename(parser, target, scope, params)?
+}
+
+priv fn wants_declaration(params: str) -> bool {
+    let decoded: ReferenceParams = try {
+        std.json.decode<ReferenceParams>(params)?
+    } catch {
+        std.json.Bad { .. } => return true,
+    }
+    if decoded.context is .Some(context) { return context.include_declaration ?? true }
+    true
+}
+
+priv fn Server.rename(s: Server, parser: Parser, target: Target, scope: Scope, params: str) -> str needs { std.sys.Fs, Native } fails { Refused } {
+    let wanted: RenameParams = try {
+        std.json.decode<RenameParams>(params)?
+    } catch {
+        std.json.Bad { .. } => fail Refused { reason: "falta el nombre nuevo" },
+    }
+    let new_name: str = wanted.new_name
+    let files: Vec<ScopeFile> = scope.files
+    check_rename(s.index, target, new_name, files)?
+    if !scope.problem.is_empty() { fail Refused { reason: scope.problem.clone() } }
+    check_files_healthy(target, files)?
+    check_unique(s.index, target)?
+    check_declaration(s.index, target, files)?
+    check_doubtful(s.index, parser, target, files)?
+    let hits: Vec<Hit> = occurrences(s.index, parser, target, files)
+    check_captured(parser, target, new_name, files, hits)?
+    s.check_unchanged(files, hits)?
+    let moved: Vec<RenameFile> = []
+    if renamed_path(target, new_name) is .Some(new_path) {
+        if !s.document_changes || !s.file_renames {
+            fail Refused { reason: "tu editor no permite renombrar archivos y habría que renombrar ${target.path}" }
+        }
+        if std.sys.Fs.exists(new_path) ?? true {
+            fail Refused { reason: "ya existe $new_path" }
+        }
+        moved.push(RenameFile { kind: "rename", old_uri: uri_of(target.path), new_uri: uri_of(new_path) })
+        // La ayuda `vars/nombre.txt` acompaña al archivo.
+        if target.kind is .Var {
+            let old_help: str = "${target.path[0..target.path.len() - 7u64]}.txt"
+            if std.sys.Fs.exists(old_help) ?? false {
+                let new_help: str = "${new_path[0..new_path.len() - 7u64]}.txt"
+                moved.push(RenameFile { kind: "rename", old_uri: uri_of(old_help), new_uri: uri_of(new_help) })
+            }
+        }
+    }
+    workspace_edit(files, hits, new_name, moved, s.document_changes)
+}
+
+/// Niega el cambio si un archivo abierto que habría que tocar ya no es en disco el que era.
+priv fn Server.check_unchanged(s: Server, files: Vec<ScopeFile>, hits: Vec<Hit>) needs { std.sys.Fs } fails { Refused } {
+    for hit in hits {
+        let path: str = files[hit.file].path
+        if s.disk.lookup(path) is .Some(seen) {
+            if read_or_empty(path) != seen {
+                fail Refused { reason: "$path cambió en disco; recárgalo antes de renombrar" }
+            }
+        }
+    }
+}
+
+priv fn Server.notified(mut s: Server, method: str, params: str) -> Vec<str> needs { std.sys.Fs } {
+    if method == "exit" {
+        s.exit = .Some(if s.shutting_down { 0u8 } else { 1u8 })
+        return []
+    }
+    if !s.initialized || s.shutting_down {
+        return []
+    }
+    if method == "textDocument/didOpen" {
+        let opened: DidOpenParams = try {
+            std.json.decode<DidOpenParams>(params)?
+        } catch {
+            std.json.Bad { .. } => return [log_message("didOpen con parámetros que no entiendo")],
+        }
+        let doc: DocumentItem = opened.text_document
+        let path: str = path_of(doc.uri)
+        s.index.add_ancestor(path)
+        s.disk.insert(path.clone(), read_or_empty(path))
+        s.docs.insert(path, doc.text.clone())
+        return [diagnostics_of(doc.uri, .Some(doc.version), doc.text)]
+    }
+    if method == "textDocument/didChange" {
+        let changed: DidChangeParams = try {
+            std.json.decode<DidChangeParams>(params)?
+        } catch {
+            std.json.Bad { .. } => return [log_message("didChange con parámetros que no entiendo")],
+        }
+        // Se pidió sincronización completa: el último cambio trae el archivo entero.
+        let count: u64 = changed.content_changes.len()
+        if count == 0 {
+            return []
+        }
+        let text: str = changed.content_changes[count - 1].text
+        s.docs.insert(path_of(changed.text_document.uri), text.clone())
+        return [diagnostics_of(changed.text_document.uri, .Some(changed.text_document.version), text)]
+    }
+    if method == "textDocument/didSave" {
+        let saved: DidSaveParams = try {
+            std.json.decode<DidSaveParams>(params)?
+        } catch {
+            std.json.Bad { .. } => return [log_message("didSave con parámetros que no entiendo")],
+        }
+        let path: str = path_of(saved.text_document.uri)
+        s.disk.insert(path.clone(), read_or_empty(path))
+        return []
+    }
+    if method == "textDocument/didClose" {
+        let closed: DidCloseParams = try {
+            std.json.decode<DidCloseParams>(params)?
+        } catch {
+            std.json.Bad { .. } => return [log_message("didClose con parámetros que no entiendo")],
+        }
+        let _ = s.docs.remove(path_of(closed.text_document.uri))
+        let _ = s.disk.remove(path_of(closed.text_document.uri))
+        return [publish(closed.text_document.uri, .None, [])]
+    }
+    []
+}
+
+/// Los problemas de sintaxis de un texto. Por ahora: cadenas, comentarios y paréntesis,
+/// corchetes o llaves sin cerrar.
+pub fn check_text(text: str) -> Vec<Diagnostic> {
+    let index: LineIndex = LineIndex.build(text)
+    let lexed: Lexed = lex(text)
+    let found: Vec<Diagnostic> = []
+    for problem in lexed.problems {
+        if found.len() >= MAX_DIAGNOSTICS {
+            break
+        }
+        found.push(Diagnostic {
+            range: index.range(text, problem.lo, problem.hi),
+            severity: 1u32,
+            source: "groovein",
+            message: problem.message.clone(),
+        })
+    }
+    found
+}
+
+priv fn diagnostics_of(uri: str, version: Option<i64>, text: str) -> str {
+    publish(uri, version, check_text(text))
+}
+
+priv fn publish(uri: str, version: Option<i64>, move diagnostics: Vec<Diagnostic>) -> str {
+    let params: str = std.json.encode<PublishDiagnostics>(PublishDiagnostics { uri: uri.clone(), diagnostics, version })
+    notification("textDocument/publishDiagnostics", params)
+}

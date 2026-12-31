@@ -1,0 +1,1 @@
+notifyTeam(canal) { ... } ejecuta el bloque y avisa al canal cómo terminó.

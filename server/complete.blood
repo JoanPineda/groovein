@@ -1,0 +1,172 @@
+/// Qué se ofrece al completar en cada contexto.
+namespace groovein
+
+priv const KIND_METHOD: u32 = 2
+priv const KIND_FUNCTION: u32 = 3
+priv const KIND_FIELD: u32 = 5
+priv const KIND_MODULE: u32 = 9
+priv const KIND_PROPERTY: u32 = 10
+priv const KIND_KEYWORD: u32 = 14
+
+priv const PLAIN: u32 = 1
+priv const SNIPPET: u32 = 2
+
+@derive(std.Json)
+pub struct CompletionItem {
+    pub label: str,
+    pub kind: u32,
+    @std.Json(omit_empty: true) pub detail: str,
+    @std.Json(omit_empty: true) pub documentation: str,
+    @std.Json(rename: "insertText") pub insert_text: str,
+    @std.Json(rename: "insertTextFormat") pub insert_format: u32,
+    /// Para que lo de la librería salga antes que los pasos.
+    @std.Json(rename: "sortText") pub sort_text: str,
+}
+
+/// Lo que se ofrece en `context`. `file` es el archivo completo y `snippets` dice si el editor
+/// sabe dejar el cursor dentro.
+pub fn suggestions(index: Index, context: Context, file: Source, snippets: bool) -> Vec<CompletionItem> {
+    match context {
+        .Nothing => [],
+        .Name { blocks } => names_in(index, blocks, snippets),
+        .Member { variable } => members(index, variable, file, snippets),
+        .Argument { variable, method, block, list, used, blocks } => {
+            if list && variable == "withCredentials" { return step_items(credential_bindings(), snippets) }
+            let keys: Vec<CompletionItem> = arguments(index, variable, method, block, used, blocks)
+            if keys.is_empty() { names_in(index, blocks, snippets) } else { keys }
+        },
+    }
+}
+
+priv fn plain(label: str, kind: u32, detail: str, documentation: str, insert: str) -> CompletionItem {
+    CompletionItem {
+        label: label.clone(),
+        kind,
+        detail: detail.clone(),
+        documentation: documentation.clone(),
+        insert_text: insert.clone(),
+        insert_format: PLAIN,
+        sort_text: "1$label",
+    }
+}
+
+/// Los nombres que se pueden escribir dentro de `blocks`.
+priv fn names_in(index: Index, blocks: Vec<str>, snippets: bool) -> Vec<CompletionItem> {
+    if names_are_free(blocks) { return [] }
+    if inside_parameters(blocks) { return step_items(parameter_kinds(), snippets) }
+    let sections: Vec<str> = sections_for(blocks)
+    if !sections.is_empty() {
+        let items: Vec<CompletionItem> = []
+        for name in sections {
+            items.push(plain(name, KIND_KEYWORD, "pipeline declarativo", "", name))
+        }
+        return items
+    }
+    let items: Vec<CompletionItem> = global_names(index, snippets)
+    // Un archivo de vars con el nombre de un paso lo sustituye.
+    for item in step_items(pipeline_steps(), snippets) {
+        if index.find(item.label).is_none() { items.push(item.clone()) }
+    }
+    items
+}
+
+priv fn step_items(steps: Vec<Step>, snippets: bool) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    for s in steps {
+        let insert: str = if snippets { s.snippet.clone() } else { s.name.clone() }
+        let item: CompletionItem = plain(s.name, KIND_FUNCTION, s.signature(), s.doc, insert)
+        if snippets { item.insert_format = SNIPPET }
+        item.sort_text = "2${s.name}"
+        items.push(item)
+    }
+    items
+}
+
+/// Cada archivo de `vars/`: con `call` se usa como `nombre()`.
+priv fn global_names(index: Index, snippets: bool) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    for file in index.vars {
+        let call: Option<u64> = function_named(file, "call")
+        if call is .Some(at) {
+            let signature: str = file.functions[at].signature()
+            // La firma se muestra con el nombre que se escribe, no con `call`.
+            let shown: str = "${file.name}${signature[4..signature.len()]}"
+            let help: str = joined(file.functions[at].doc, file.help)
+            let insert: str = if snippets { "${file.name}($$0)" } else { "${file.name}()" }
+            let item: CompletionItem = plain(file.name, KIND_FUNCTION, shown, help, insert)
+            if snippets { item.insert_format = SNIPPET }
+            items.push(item)
+        } else {
+            items.push(plain(file.name, KIND_MODULE, "vars/${file.name}.groovy", file.help, file.name))
+        }
+    }
+    items
+}
+
+priv fn properties(names: Vec<str>, detail: str) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    for name in names {
+        items.push(plain(name, KIND_PROPERTY, detail, "", name))
+    }
+    items
+}
+
+priv fn members(index: Index, variable: str, file: Source, snippets: bool) -> Vec<CompletionItem> {
+    // Un archivo de vars gana a los nombres que pone Jenkins.
+    let .Some(at) = index.find(variable) else {
+        return match variable {
+            "env" => properties(environment_names(file), "variable de entorno"),
+            "params" => properties(parameter_names(file), "parámetro del trabajo"),
+            "currentBuild" => properties(build_properties(), "currentBuild"),
+            "steps" | "script" | "this" => names_in(index, [], snippets),
+            _ => [],
+        }
+    }
+    let items: Vec<CompletionItem> = []
+    for f in index.vars[at].functions {
+        if f.name == "call" || f.hidden { continue }
+        items.push(plain(f.name, KIND_METHOD, f.signature(), f.doc, f.name))
+    }
+    items
+}
+
+priv fn key_item(name: str, detail: str, help: str, block: bool) -> CompletionItem {
+    let insert: str = if block { "$name = " } else { "$name: " }
+    plain(name, KIND_FIELD, detail, help, insert)
+}
+
+priv fn arguments(index: Index, variable: str, method: str, block: bool, used: Vec<str>, blocks: Vec<str>) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    let .Some(at) = index.find(variable) else {
+        // Las llaves de un paso llevan código, no claves.
+        if block || !method.is_empty() { return items }
+        let .Some(found) = step_named(variable, blocks) else { return items }
+        for label in found.params {
+            let name: str = param_name(label)
+            if !used.contains(name) { items.push(key_item(name, label, "", false)) }
+        }
+        return items
+    }
+    let wanted: str = if method.is_empty() { "call" } else { method.clone() }
+    let .Some(f) = function_named(index.vars[at], wanted) else { return items }
+    // Dentro de llaves solo si la función toma sus claves de ahí.
+    if block && !index.vars[at].functions[f].block_keys { return items }
+    for key in index.vars[at].functions[f].keys {
+        if used.contains(key.name) { continue }
+        items.push(key_item(key.name, "vars/$variable.groovy", key.help, block))
+    }
+    items
+}
+
+priv fn function_named(file: VarFile, name: str) -> Option<u64> {
+    for i in 0u64..file.functions.len() {
+        if file.functions[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn joined(doc: str, help: str) -> str {
+    if help.is_empty() { return doc.clone() }
+    if doc.is_empty() { return help.clone() }
+    "$doc\n\n$help"
+}

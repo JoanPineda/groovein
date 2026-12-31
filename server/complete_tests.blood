@@ -1,0 +1,219 @@
+/// Completar contra la librería de ejemplo `tests/acme`, con mensajes LSP.
+namespace groovein
+
+/// La respuesta a una petición.
+@derive(std.Json)
+struct CompletionReply {
+    pub result: Vec<CompletionItem>,
+}
+
+const START: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"initializationOptions\":{\"libraryPaths\":[\"tests/acme\"]},\"capabilities\":{}}}"
+
+const SCRIPT: str = "file:///nada/Jenkinsfile"
+
+fn open_message(uri: str, text: str) -> str {
+    let item: str = std.json.encode<DocumentItem>(DocumentItem { uri: uri.clone(), version: 1, text: text.clone() })
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$item}}"
+}
+
+/// Abre `marked` sin la marca `¦` y pide completar donde estaba.
+fn complete_at(mut server: Server, parser: Parser, uri: str, marked: str) -> Vec<CompletionItem> needs { std.sys.Fs, Native } fails { NotFound, std.json.Bad } {
+    let at: u64 = marked.find("¦")?
+    let text: str = marked.replace("¦", "")
+    let _ = server.handle(parser, open_message(uri, text))
+    let position: Position = LineIndex.build(text).position(text, at)
+    let where: str = std.json.encode<Position>(position)
+    let request: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$where}}"
+    let replies: Vec<str> = server.handle(parser, request)
+    assert replies.len() == 1
+    std.json.decode<CompletionReply>(replies[0])?.result
+}
+
+/// Las etiquetas de lo que sale de la librería; los pasos de Jenkins se prueban aparte.
+fn labels(items: Vec<CompletionItem>) -> str {
+    let names: Vec<str> = []
+    for item in items {
+        if !item.sort_text.starts_with("2") { names.push(item.label.clone()) }
+    }
+    std.text.join(names, ",")
+}
+
+/// Cada caso es un texto con `¦` en el cursor y las etiquetas que deben salir.
+fn check_cases(cases: Vec<str>) -> Vec<str> needs { std.sys.Fs, Native } fails { NotFound, std.json.Bad, ParseFailed } {
+    let parser = Parser.new()?
+    defer parser.close()
+    let server = Server.new()
+    let _ = server.handle(parser, START)
+    let wrong: Vec<str> = []
+    for i in 0u64..cases.len() / 2u64 {
+        let text: str = cases[i * 2u64]
+        let want: str = cases[i * 2u64 + 1u64]
+        let got: str = labels(complete_at(mut server, parser, SCRIPT, text)?)
+        if got != want { wrong.push("$text => [$got], se esperaba [$want]") }
+    }
+    wrong
+}
+
+const ALL: str = "buildImage,deployApp,log,notifyTeam"
+
+test "nombre punto: las funciones de ese archivo de vars" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_cases([
+            "node {\n    log.¦\n}\n", "info,warn,fail",
+            "node {\n    log.in¦\n    sh 'make'\n}\n", "info,warn,fail",
+            "log.¦", "info,warn,fail",
+            "echo \"x $${log.¦}\"\n", "info,warn,fail",
+            "deployApp.¦\n", "rollback",
+            "notifyTeam.¦\n", "success,failure",
+            "script {\n  steps.log.¦\n}\n", "info,warn,fail",
+            "a.log.¦\n", "",
+            "desconocido.¦\n", "",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "dentro de cadenas y comentarios no se ofrece nada" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_cases([
+            "echo 'log.¦'\n", "",
+            "// log.¦\n", "",
+            "/* log.¦ */\n", "",
+            "echo \"$${x} log.¦\"\n", "",
+            "sh '''\n  log.¦\n'''\n", "",
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "un nombre suelto: todos los archivos de vars" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_cases([
+            "node {\n    ¦\n}\n", ALL,
+            "pipeline {\n  stages {\n    stage('a') {\n      steps {\n        dep¦\n", ALL,
+            "def x = ¦\n", ALL,
+            "¦", ALL,
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "con call() se completa como nombre()" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, START)
+        let items = complete_at(mut server, parser, SCRIPT, "¦")?
+        assert items[1].label == "deployApp"
+        assert items[1].insert_text == "deployApp()"
+        assert items[1].detail == "deployApp(Map args = [:])"
+        assert items[1].documentation == "Despliega una aplicación."
+        // Sin call se escribe el nombre a secas.
+        assert items[2].label == "log"
+        assert items[2].insert_text == "log"
+        // La ayuda de vars/nombre.txt acompaña.
+        assert !items[3].documentation.is_empty()
+
+        let methods = complete_at(mut server, parser, SCRIPT, "log.¦")?
+        assert methods[2].detail == "fail(String message, int code = 1)"
+        assert methods[2].insert_text == "fail"
+    }
+}
+
+test "las claves de un mapa y del bloque de configuración" {
+    provide { Native, std.sys.Host } {
+        let wrong = check_cases([
+            "deployApp(¦\n", "name,environment,replicas,version",
+            "deployApp(¦)\n", "name,environment,replicas,version",
+            "deployApp(name: 'a', ¦)\n", "environment,replicas,version",
+            "deployApp(name: 'a',\n          rep¦\n", "environment,replicas,version",
+            "deployApp([name: 'a', ¦])\n", "environment,replicas,version",
+            "deployApp name: 'a', ¦\n", "environment,replicas,version",
+            "notifyTeam.success(¦\n", "channel",
+            "buildImage {\n    ¦\n}\n", "image,tag,context",
+            "buildImage {\n    image = 'x'\n    ¦\n}\n", "tag,context",
+            // En el lugar de un valor van nombres, no claves.
+            "deployApp(name: ¦)\n", ALL,
+            // `log.info` no recibe mapa; dentro de stage { } se escribe código.
+            "log.info(¦)\n", ALL,
+            "stage('a') {\n    ¦\n}\n", ALL,
+        ])?
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "lo que inserta cada clave y su ayuda" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, START)
+        let in_call = complete_at(mut server, parser, SCRIPT, "deployApp(¦")?
+        assert in_call[0].insert_text == "name: "
+        assert in_call[0].documentation == "nombre de la aplicación (obligatorio)"
+        let in_block = complete_at(mut server, parser, SCRIPT, "buildImage {\n  ¦\n}")?
+        assert in_block[0].insert_text == "image = "
+        assert in_block[0].documentation == "nombre de la imagen"
+    }
+}
+
+test "el Jenkinsfile roto de la librería sigue completando" {
+    provide { Native, std.sys.Host } {
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, START)
+        let text = std.sys.Fs.read_text("tests/acme/broken/Jenkinsfile")?
+        let marked = text.replace("log.\n", "log.¦\n")
+        assert marked != text
+        assert labels(complete_at(mut server, parser, SCRIPT, marked)?) == "info,warn,fail"
+    }
+}
+
+const LIBRARY: str = "file:///repo/lib"
+
+const ROOTED: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///repo\",\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}}"
+
+test "la librería se descubre, se relee del disco y los archivos abiertos ganan" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/lib/vars")?
+        std.sys.write_text("/repo/lib/vars/saluda.groovy", "def call(String a) { }\n")?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        // La librería está una carpeta por debajo del espacio de trabajo.
+        let _ = server.handle(parser, ROOTED)
+        let first = complete_at(mut server, parser, SCRIPT, "¦")?
+        assert labels(first) == "saluda"
+        assert first[0].insert_text == "saluda($$0)"
+        assert first[0].insert_format == 2u32
+
+        // Llega un archivo nuevo, como con un `git pull`.
+        std.sys.write_text("/repo/lib/vars/adios.groovy", "def ya() { }\n")?
+        assert labels(complete_at(mut server, parser, SCRIPT, "¦")?) == "adios,saluda"
+        assert labels(complete_at(mut server, parser, SCRIPT, "adios.¦")?) == "ya"
+
+        // Lo escrito en el editor, sin guardar, cuenta.
+        let _ = server.handle(parser, open_message("$LIBRARY/vars/adios.groovy", "def ya() { }\ndef luego(int n) { }\n"))
+        assert labels(complete_at(mut server, parser, SCRIPT, "adios.¦")?) == "ya,luego"
+    }
+}
+
+test "un archivo de vars a medio escribir conserva lo que sí se lee" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/vars")?
+        std.sys.write_text("/repo/vars/roto.groovy", "def uno(String a) {\n    echo a\n}\n\ndef dos() {\n    echo \"sin cerrar\n\ndef tres(java.util.Map m, String... rest) {\n}\n")?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, ROOTED)
+        assert labels(complete_at(mut server, parser, SCRIPT, "roto.¦")?) == "uno,dos,tres"
+    }
+}
+
+test "las rutas con espacios y acentos se decodifican" {
+    assert path_of("file:///home/a%20b/%C3%B1.groovy") == "/home/a b/ñ.groovy"
+    assert uri_of("/home/a b/ñ.groovy") == "file:///home/a%20b/%C3%B1.groovy"
+    assert path_of("untitled:1") == "untitled:1"
+}

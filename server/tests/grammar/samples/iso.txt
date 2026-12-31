@@ -1,0 +1,256 @@
+class A implements B { }
+class A extends B { }
+class A extends B implements C { }
+class A extends b.C { }
+interface A extends B { }
+enum E { A, B }
+trait T { }
+class A { A(x) { y() } }
+class A { A() { } }
+class A { A(String x) { y() } }
+class A { A(String x, int z = 1) { } }
+class A { def x⏎ int y⏎ String z = 'q'⏎}
+class A { def x = 1; int y; }
+class A { URL u⏎ AWS aws⏎ T t⏎ T get() { t }⏎}
+URL u = new URL(x)
+def call(URL u) { u }
+AWS aws = new AWS(this)
+Aws aws = new Aws(this)
+String f() { 1 }
+T f() { 1 }
+static f() { 1 }
+def f(String... a) { }
+def f(a, b) { }
+def f(a) { }
+def f(a = 1) { }
+def f(final String a) { }
+def f(Map<String, List<String>> a) { }
+def f(String[] a) { }
+def f(java.util.Map a) { }
+java.util.Map f() { 1 }
+def f(Map a = [:]) { }
+def "my name"() { }
+void f() throws E { g() }
+/** doc */⏎def f() { }
+/** Does it. */⏎def f() { }
+/** Does it. More text. */⏎def f() { }
+/**⏎ * Does it⏎ */⏎def f() { }
+/**⏎ * Does it, e.g. a b.⏎ * @param x the thing (with parens), see http://a.b/c⏎ * @return {@code y}⏎ */⏎def f(x) { }
+/**⏎ * @param x thing⏎ */⏎def f(x) { }
+/**⏎ */⏎def f() { }
+/***/⏎def f() { }
+/* plain */⏎def f() { }
+pipeline { agent any }⏎def f() { }
+pipeline { agent any }⏎echo 'x'
+def f() { }⏎pipeline { agent any }
+if (x) { a() }⏎pipeline { agent any }
+def x = [1]⏎pipeline { agent any }
+def x = sh(script: 'a')⏎pipeline { agent any }
+def x = a.collect { it }
+def x = a.collect { it }.join(',')
+def x = a.collect { it.b }.findAll { it }
+def x = a.collect({ it }).join(',')
+def x = a.collect() { it }.join(',')
+return a.collect { it }
+a.each { it }
+a.each { it }.b()
+def x = readJSON file: 'a.json'
+def x = readJSON(file: 'a.json')
+def x = sh script: 'a', returnStdout: true
+def x = tool 'node'
+def x = input message: 'a', ok: 'b'
+return sh(script: 'a')
+return sh 'a'
+echo "${tool 'x'}"
+echo "${a.collect { it }.join(',')}"
+echo "${a ? 'b' : "c"}"
+echo "$a.b and ${c}"
+x = a ==~ /^v\d+$/
+x = a ==~ /v\d+/
+x = a =~ /(a|b)$/
+x = a.replaceAll(/[^a-z]/, '-')
+x = a / b
+x = ''
+x = ""
+x = 'a'⏎y = ''⏎z = 'b'
+x = a?.b
+x = a?.b?.c()
+x = a?.b()
+x = a*.b
+x = a*.b()
+x = [*a, b]
+x = [*: a]
+x = [*: a, b: 1]
+x = [a: 1]
+x = [:]
+x = [a: 1, 'b': 2, (c): 3, "${d}": 4]
+x = ['a']
+x = a ?: b
+x = a ? b : c
+x = 0..<3
+x = 0..3
+x = a[0..-2]
+x = (String) y
+x = (a + b) * c
+x = y as Map
+x = y as String[]
+x = y as List<String>
+x = new Foo(a)
+x = new Foo(a: 1)
+x = new ArrayList<String>()
+x = new HashMap<>()
+x = new a.b.Foo()
+x = new Foo() { }
+x = new int[3]
+def (a, b) = x
+def (a, b) = [1, 2]
+def a, b
+def a = 1, b = 2
+String a, b
+final x = 1
+final String x = 'a'
+List<String> x = []
+List<Map<String, String>> x = []
+Map.Entry x = y
+def x = { a, b -> a }
+def x = { String a -> a }
+def x = { -> 1 }
+def x = { it }
+def x = { return 1 }
+assert a == 1
+assert a : 'b'
+assert a, 'b'
+switch (a) { case 1: b(); break; default: c() }
+for (a in b) { c() }
+for (a in 1..3) { c() }
+for (def a in b) { c() }
+for (String a in b) { c() }
+for (String a : b) { c() }
+for (a : b) { c() }
+for (int i = 0; i < 3; i++) { c() }
+throw new E('a')
+throw e
+if (!a) { b() }
+if (a) { b() } else if (c) { d() } else { e() }
+if (a) return
+if (a) { return }⏎b()
+if (a) { return⏎}⏎b()
+return⏎b 'x'
+a.b.c = 1
+a['b'] = 1
+a['b']['c'] = 1
+a << b
+a += 1
+a++
+a.b 'c'
+a.b c: 1
+a.b(c) { d() }
+a.b(c: 1) { d() }
+a { b() }
+a('b') { c() }
+a b, { c() }
+a 'b', { c() }
+a.b.c.d()
+a().b().c()
+a⏎    .b()⏎    .c()
+a.⏎    b()
+a.b()⏎a.c()
+"${a}"()
+a."${b}"()
+a.'b'
+a.class
+a.&b
+a.@b
+this.a = b
+super.a()
+super(a)
+this(a)
+({ a() })()
+!(a instanceof B)
+a !in b
+a <=> b
+a <=> 'b'
+a in b
+-a
+a - b
+@Library('x') _
+@Library('x') _⏎a()
+@Library('x')⏎import a.B
+@Grab('x')⏎import a.B
+@Field def x = 1
+@Field String x = 'a'
+@Field static final X = 1
+@A(b = 1) class C { }
+@NonCPS⏎String f() { 1 }
+@NonCPS def f() { 1 }
+@Override void f() { 1 }
+import a.B
+import a.b.*
+import static a.B.*
+import static a.B.c
+import a.B as C
+package a.b
+a = """x "y" $z ${w}"""
+a = '''x 'y' $z'''
+a = 'x \$ y'
+a = '\\d'
+a = $/x/$
+sh "a ${b} c"
+sh """a ${b} c"""
+sh '''⏎a⏎'''.stripIndent()
+sh """⏎a "b"⏎""".trim()
+sh(script: """⏎a⏎""", returnStdout: true)
+sh label: 'a', script: 'b'
+echo a.b
+echo a.b()
+echo a[0]
+echo a + 'b'
+echo "a" + b.c
+echo(a)
+echo new Date()
+echo "a".b()
+stage 'x'
+stage('x') { }
+node { }
+label 'a'
+a: for (b in c) { break a }
+while (a) { b() }
+do { a() } while (b)
+synchronized (a) { b() }
+1.5
+x = 1.0e-3
+x = 1G
+x = ~/a/
+x = a ? [b: 1] : [:]
+x = a.b ?: c.d()
+x = a && !b || c
+x = a |  b
+x = { [a: 1] }
+f(*a)
+f(a, *b)
+f(a: 1, *: b)
+def f() {⏎ a()⏎}⏎⏎def g() {⏎ b()⏎}
+try { a() } catch (Exception e) { b() }
+try { a() } catch (e) { b() }
+try { a() } catch (Exception e) { b() } finally { c() }
+try { a() } finally { c() }
+try { a() } catch (IOException e) { b() } catch (Exception f) { c() }
+try { a() } catch (IOException | RuntimeException e) { b() }
+try { a() } catch (java.io.IOException e) { b() }
+try { a() } catch (Exception e) { }
+/** doc */⏎def f() { }⏎def g() { }⏎/** Other. */⏎def h() { }
+/** doc with e.g. dot */⏎def f() { }⏎def g() { }
+Closure body = { it }
+private void f() { a() }
+private f() { a() }
+class A { private f() { a() } }
+class A { static f(x) { a() } }
+class A { A(String x) { this.x = x }⏎ def g() { 1 }⏎}
+class A implements B { def f() { 1 }⏎ String g() { 2 }⏎}
+class A implements B, C { def f() { 1 }⏎}
+def f() { a.collect { it } }
+def f() { a.collect { it }.size() }
+if (a.any { it.b }) { c() }
+x = a.find { it.b }?.c
+x = "a" as String
+echo "b: ${a.b()} ${c['d']} ${e ?: 'f'}"

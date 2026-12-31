@@ -1,0 +1,482 @@
+==========
+code after a pipeline block
+==========
+pipeline { agent any }
+def f() { }
+---
+(source_file
+  (pipeline
+    (closure
+      (juxt_function_call
+        function: (identifier)
+        args: (argument_list
+          (identifier)))))
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure)))
+==========
+capitalised and all-caps names are names
+==========
+def DoStuff() { }
+static DoIt() { }
+def MyVar = 1
+MAX = 3
+echo MAX
+---
+(source_file
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure))
+  (function_definition
+    (modifier)
+    function: (identifier)
+    parameters: (parameter_list)
+    body: (closure))
+  (declaration
+    name: (identifier)
+    value: (number_literal))
+  (assignment
+    (identifier)
+    (number_literal))
+  (juxt_function_call
+    function: (identifier)
+    args: (argument_list
+      (identifier))))
+==========
+all-caps class, constructor and parameter type
+==========
+class AWS {
+    AWS(URL url) { }
+}
+---
+(source_file
+  (class_definition
+    name: (identifier)
+    body: (closure
+      (constructor_definition
+        function: (identifier)
+        parameters: (parameter_list
+          (parameter
+            type: (identifier)
+            name: (identifier)))
+        body: (closure)))))
+==========
+parameters with final, annotation, varargs and a qualified type
+==========
+def f(final String a, @Deprecated int b, java.util.Map c, String... d) { }
+---
+(source_file
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list
+      (parameter
+        (modifier)
+        type: (identifier)
+        name: (identifier))
+      (parameter
+        (annotation
+          (identifier))
+        type: (builtintype)
+        name: (identifier))
+      (parameter
+        type: (dotted_identifier
+          (identifier)
+          (identifier)
+          (identifier))
+        name: (identifier))
+      (parameter
+        type: (identifier)
+        name: (identifier)))
+    body: (closure)))
+==========
+qualified types against commands
+==========
+java.util.Map m
+steps.echo msg
+---
+(source_file
+  (declaration
+    type: (dotted_identifier
+      (identifier)
+      (identifier)
+      (identifier))
+    name: (identifier))
+  (juxt_function_call
+    function: (dotted_identifier
+      (identifier)
+      (identifier))
+    args: (argument_list
+      (identifier))))
+==========
+two catches, multi-catch and a qualified exception type
+==========
+try {
+    go()
+} catch (IOException | IllegalStateException e) {
+} catch (java.lang.Exception e) {
+}
+---
+(source_file
+  (try_statement
+    body: (closure
+      (function_call
+        function: (identifier)
+        args: (argument_list)))
+    catch_exception: (declaration
+      type: (identifier)
+      type: (identifier)
+      name: (identifier))
+    catch_body: (closure)
+    catch_exception: (declaration
+      type: (dotted_identifier
+        (identifier)
+        (identifier)
+        (identifier))
+      name: (identifier))
+    catch_body: (closure)))
+==========
+typed for-in
+==========
+for (String s : names) { }
+for (final def s in names) { }
+---
+(source_file
+  (for_in_loop
+    type: (identifier)
+    variable: (identifier)
+    collection: (identifier)
+    body: (closure))
+  (for_in_loop
+    (modifier)
+    variable: (identifier)
+    collection: (identifier)
+    body: (closure)))
+==========
+classic for that assigns instead of declaring
+==========
+for (i = 0; i < 3; i++) { }
+---
+(source_file
+  (for_loop
+    (for_parameters
+      initializer: (assignment
+        (identifier)
+        (number_literal))
+      condition: (binary_op
+        (identifier)
+        (number_literal))
+      increment: (increment_op
+        (identifier)))
+    body: (closure)))
+==========
+multiple assignment
+==========
+def (a, b) = x
+def (String c, int d) = x
+---
+(source_file
+  (declaration
+    name: (identifier)
+    name: (identifier)
+    value: (identifier))
+  (declaration
+    type: (identifier)
+    name: (identifier)
+    type: (builtintype)
+    name: (identifier)
+    value: (identifier)))
+==========
+several names in one declaration
+==========
+String a, b
+int c = 1, d = 2
+---
+(source_file
+  (declaration
+    type: (identifier)
+    name: (identifier)
+    name: (identifier))
+  (declaration
+    type: (builtintype)
+    name: (identifier)
+    value: (number_literal)
+    name: (identifier)
+    value: (number_literal)))
+==========
+as takes a type
+==========
+x = y as Map
+x = y as String[]
+x = y as List<String>
+---
+(source_file
+  (assignment
+    (identifier)
+    (binary_op
+      (identifier)
+      (identifier)))
+  (assignment
+    (identifier)
+    (binary_op
+      (identifier)
+      (array_type
+        (identifier))))
+  (assignment
+    (identifier)
+    (binary_op
+      (identifier)
+      (type_with_generics
+        (identifier)
+        (generics
+          (identifier))))))
+==========
+new with generics and diamond
+==========
+x = new ArrayList<String>()
+x = new HashMap<>()
+---
+(source_file
+  (assignment
+    (identifier)
+    (unary_op
+      (function_call
+        function: (type_with_generics
+          (identifier)
+          (generics
+            (identifier)))
+        args: (argument_list))))
+  (assignment
+    (identifier)
+    (unary_op
+      (function_call
+        function: (type_with_generics
+          (identifier)
+          (generics))
+        args: (argument_list)))))
+==========
+method call after a trailing closure
+==========
+def x = a.collect { it }.join(',')
+---
+(source_file
+  (declaration
+    name: (identifier)
+    value: (function_call
+      function: (dotted_identifier
+        (function_call
+          function: (dotted_identifier
+            (identifier)
+            (identifier))
+          args: (argument_list
+            (closure
+              (identifier))))
+        (identifier))
+      args: (argument_list
+        (string
+          (string_content))))))
+==========
+commands without parentheses used as values
+==========
+def out = sh script: 'a', returnStdout: true
+def node = tool 'node'
+return sh 'a'
+echo "${tool 'x'}"
+---
+(source_file
+  (declaration
+    name: (identifier)
+    value: (juxt_function_call
+      function: (identifier)
+      args: (argument_list
+        (map_item
+          key: (identifier)
+          value: (string
+            (string_content)))
+        (map_item
+          key: (identifier)
+          value: (boolean_literal)))))
+  (declaration
+    name: (identifier)
+    value: (juxt_function_call
+      function: (identifier)
+      args: (argument_list
+        (string
+          (string_content)))))
+  (return
+    (juxt_function_call
+      function: (identifier)
+      args: (argument_list
+        (string
+          (string_content)))))
+  (juxt_function_call
+    function: (identifier)
+    args: (argument_list
+      (string
+        (interpolation
+          (juxt_function_call
+            function: (identifier)
+            args: (argument_list
+              (string
+                (string_content)))))))))
+==========
+a value does not take the next line as its argument
+==========
+def x = y
+echo z
+x = a.b
+y = 1
+---
+(source_file
+  (declaration
+    name: (identifier)
+    value: (identifier))
+  (juxt_function_call
+    function: (identifier)
+    args: (argument_list
+      (identifier)))
+  (assignment
+    (identifier)
+    (dotted_identifier
+      (identifier)
+      (identifier)))
+  (assignment
+    (identifier)
+    (number_literal)))
+==========
+closure that declares two variables, closure with two parameters
+==========
+x = { String a, b
+    b = a }
+def c = { String a, int b = 2 -> a }
+---
+(source_file
+  (assignment
+    (identifier)
+    (closure
+      (declaration
+        type: (identifier)
+        name: (identifier)
+        name: (identifier))
+      (assignment
+        (identifier)
+        (identifier))))
+  (declaration
+    name: (identifier)
+    value: (closure
+      (parameter_list
+        (parameter
+          type: (identifier)
+          name: (identifier))
+        (parameter
+          type: (builtintype)
+          name: (identifier)
+          value: (number_literal)))
+      (identifier))))
+==========
+assert with a message
+==========
+assert a == 1 : 'no'
+---
+(source_file
+  (assertion
+    (binary_op
+      (identifier)
+      (number_literal))
+    (string
+      (string_content))))
+==========
+annotated imports
+==========
+@Grab('a:b:1')
+import a.B
+@Library('x')
+import a.C
+---
+(source_file
+  (groovy_import
+    (annotation
+      (identifier)
+      (argument_list
+        (string
+          (string_content))))
+    import: (qualified_name
+      (identifier)
+      (identifier)))
+  (groovy_import
+    (annotation
+      (identifier)
+      (argument_list
+        (string
+          (string_content))))
+    import: (qualified_name
+      (identifier)
+      (identifier))))
+==========
+annotation with a named value
+==========
+@A(b = 1) class C { }
+---
+(source_file
+  (class_definition
+    (annotation
+      (identifier)
+      (argument_list
+        (assignment
+          (identifier)
+          (number_literal))))
+    name: (identifier)
+    body: (closure)))
+==========
+qualified name as a type argument
+==========
+def f(List<java.util.Map> x) { }
+---
+(source_file
+  (function_definition
+    function: (identifier)
+    parameters: (parameter_list
+      (parameter
+        type: (type_with_generics
+          (identifier)
+          (generics
+            (dotted_identifier)))
+        name: (identifier)))
+    body: (closure)))
+==========
+capitalised steps and labels
+==========
+MY_STEP 'a'
+MY_STEP { }
+OUTER: for (a in b) { }
+---
+(source_file
+  (juxt_function_call
+    function: (identifier)
+    args: (argument_list
+      (string
+        (string_content))))
+  (function_call
+    function: (identifier)
+    args: (argument_list
+      (closure)))
+  (label
+    name: (identifier))
+  (for_in_loop
+    variable: (identifier)
+    collection: (identifier)
+    body: (closure)))
+==========
+slashy string ending in a dollar sign
+==========
+x = a ==~ /v$/
+---
+(source_file
+  (assignment
+    (identifier)
+    (binary_op
+      (identifier)
+      (string
+        (string_content)
+        (string_content)))))

@@ -1,0 +1,39 @@
+/// Pruebas contra el binario ya compilado (`build/groovein`): se le mandan mensajes LSP reales
+/// por su entrada estándar. Hay que compilar antes de probar.
+namespace groovein
+
+/// Arranca el binario con `messages` como entrada y devuelve su salida.
+fn talk(messages: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let wire: str = ""
+    for message in messages {
+        wire.push(frame(message))
+    }
+    std.sys.Fs.make_dir_all("build/tmp")?
+    std.sys.write_text("build/tmp/input.lsp", wire)?
+    std.sys.Process.run(std.sys.shell_command("build/groovein < build/tmp/input.lsp"))?
+}
+
+test "Neovim sin ventana se conecta, recibe las marcas y ve cómo se limpian" {
+    provide { std.sys.Host } {
+        let command: str = "nvim --headless --clean -l ../editors/nvim/test.lua 2>&1; echo salida=$$?"
+        let output = std.sys.Process.run(std.sys.shell_command(command))?
+        std.sys.Stdio.eprintln(output.stdout)
+        assert output.stdout.contains("salida=0")
+    }
+}
+
+test "el binario atiende una sesión completa" {
+    provide { std.sys.Host } {
+        let output = talk([
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/Jenkinsfile\",\"languageId\":\"groovy\",\"version\":1,\"text\":\"pipeline {\\n  agent any\\n\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+        ])?
+        assert output.stdout.contains("Content-Length: ")
+        assert output.stdout.contains("\"serverInfo\"")
+        assert output.stdout.contains("'{' sin cerrar")
+        assert output.stdout.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+    }
+}

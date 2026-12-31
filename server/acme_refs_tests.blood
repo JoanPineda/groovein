@@ -1,0 +1,145 @@
+/// Referencias y renombrar contra `tests/acme`, con los archivos de verdad en disco. Son los
+/// casos de la etapa 5 de `tests/acme/ESPERADO.md`.
+namespace groovein
+
+/// `initialize` con la librería de ejemplo por ruta absoluta, como la manda un editor.
+fn acme_start(folder: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://$folder\",\"capabilities\":{\"workspace\":{\"workspaceEdit\":{\"resourceOperations\":[\"rename\"]}}}}}"
+}
+
+fn acme_folder() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("PWD") ?? "."}/tests/acme"
+}
+
+/// Pregunta `method` sobre la primera aparición de `word` en la primera línea de `file` que
+/// contiene `line`.
+fn acme_ask(mut server: Server, parser: Parser, folder: str, file: str, line: str, word: str, method: str, extra: str) -> str needs { std.sys.Fs, Native } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let path: str = "$folder/$file"
+    let text: str = std.sys.Fs.read_text(path)?
+    let start: u64 = text.find(line)?
+    let at: u64 = start + line.find(word)?
+    open_file(mut server, parser, path, text)
+    let where: str = std.json.encode<Position>(LineIndex.build(text).position(text, at))
+    let replies: Vec<str> = server.handle(parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":{\"textDocument\":{\"uri\":\"${uri_of(path)}\"},\"position\":$where$extra}}")
+    assert replies.len() == 1
+    replies[0].clone()
+}
+
+/// Una copia de la librería sin `broken/`, que impide renombrar lo que menciona.
+fn acme_copy() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let from: str = acme_folder()
+    let to: str = "${std.sys.Env.var("PWD") ?? "."}/build/tmp/acme-sin-roto"
+    for dir in ["vars", "ci", "src/org/acme/ci"] {
+        std.sys.Fs.make_dir_all("$to/$dir")?
+    }
+    for file in ["Jenkinsfile", "ci/release.jenkinsfile", "vars/log.groovy", "vars/deployApp.groovy", "vars/notifyTeam.groovy", "vars/notifyTeam.txt", "vars/buildImage.groovy", "src/org/acme/ci/Version.groovy", "src/org/acme/ci/Docker.groovy"] {
+        std.sys.write_text("$to/$file", std.sys.Fs.read_text("$from/$file")?)?
+    }
+    to
+}
+
+/// Los archivos (sin repetir) que aparecen en unas referencias, ya sin la carpeta.
+fn files_of(reply: str, folder: str) -> str fails { std.json.Bad } {
+    let found: Vec<str> = []
+    let prefix: str = "${uri_of(folder)}/"
+    for location in std.json.decode<ReferencesReply>(reply)?.result {
+        let shown: str = location.uri.replace(prefix, "")
+        if !found.contains(shown) { found.push(shown) }
+    }
+    std.text.join(found, " ")
+}
+
+test "acme: referencias de log.info en vars/ y en los Jenkinsfile" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let reply = acme_ask(mut server, parser, folder, "Jenkinsfile", "log.info \"Listo", "info", "textDocument/references", ",\"context\":{\"includeDeclaration\":true}")?
+        assert files_of(reply, folder)? == "Jenkinsfile vars/deployApp.groovy vars/log.groovy"
+    }
+}
+
+test "acme: renombrar deployApp cambia el archivo y sus usos, también deployApp.rollback" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_copy()?
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let reply = acme_ask(mut server, parser, folder, "Jenkinsfile", "deployApp name:", "deployApp", "textDocument/rename", ",\"newName\":\"ship\"")?
+        let shown: str = summary(reply)?.replace("${uri_of(folder)}/", "")
+        assert shown == "Jenkinsfilex1 ci/release.jenkinsfilex2 vars/deployApp.groovy>vars/ship.groovy"
+    }
+}
+
+test "acme: renombrar deployApp se niega mientras el archivo roto lo mencione" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let reply = acme_ask(mut server, parser, folder, "Jenkinsfile", "deployApp name:", "deployApp", "textDocument/rename", ",\"newName\":\"ship\"")?
+        assert reply.contains("broken/Jenkinsfile tiene errores de sintaxis")
+    }
+}
+
+test "acme: renombrar Version cambia el archivo, los import y los usos" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let reply = acme_ask(mut server, parser, folder, "src/org/acme/ci/Version.groovy", "class Version", "Version", "textDocument/rename", ",\"newName\":\"Release\"")?
+        let shown: str = summary(reply)?.replace("${uri_of(folder)}/", "")
+        assert shown == "ci/release.jenkinsfilex3 src/org/acme/ci/Version.groovyx8 vars/deployApp.groovyx3 src/org/acme/ci/Version.groovy>src/org/acme/ci/Release.groovy"
+    }
+}
+
+/// Renombra `word`, en la primera línea de `file` que contiene `line`, en la librería de ejemplo
+/// sin el archivo roto. Devuelve el resumen de los cambios, o el error.
+fn acme_renamed(file: str, line: str, word: str, new_name: str) -> str needs { std.sys.Env, std.sys.Fs, Native } fails { std.sys.IoError, std.Malformed, NotFound, ParseFailed, std.json.Bad } {
+    let folder: str = acme_copy()?
+    let parser = Parser.new()?
+    defer parser.close()
+    let server = Server.new()
+    let _ = server.handle(parser, acme_start(folder))
+    let reply = acme_ask(mut server, parser, folder, file, line, word, "textDocument/rename", ",\"newName\":\"$new_name\"")?
+    if reply.contains("\"error\"") { return reply }
+    summary(reply)?.replace("${uri_of(folder)}/", "")
+}
+
+test "acme: renombrar métodos, campos y funciones no se niega sin motivo" {
+    provide { Native, std.sys.Host } {
+        let docker: str = "src/org/acme/ci/Docker.groovy"
+        let version: str = "src/org/acme/ci/Version.groovy"
+        assert acme_renamed(docker, "void push(", "push", "publish")? == "src/org/acme/ci/Docker.groovyx1 vars/deployApp.groovyx1"
+        // La llamada encadenada sobre `Version.parse(...)` también cuenta.
+        assert acme_renamed(version, "Version bump(", "bump", "next")? == "ci/release.jenkinsfilex1 src/org/acme/ci/Version.groovyx1"
+        assert acme_renamed(version, "final int patch", "patch", "build")? == "src/org/acme/ci/Version.groovyx4"
+        // `post { failure { } }` es una sección del pipeline, no la función de `notifyTeam`.
+        assert acme_renamed("vars/notifyTeam.groovy", "def failure(", "failure", "broke")? == "vars/notifyTeam.groovyx2"
+    }
+}
+
+test "acme: renombrar el vars log cambia todos sus usos y el archivo" {
+    provide { Native, std.sys.Host } {
+        let shown = acme_renamed("Jenkinsfile", "log.info \"Listo", "log", "logger")?
+        assert shown == "Jenkinsfilex1 vars/deployApp.groovyx2 vars/notifyTeam.groovyx1 vars/log.groovy>vars/logger.groovy"
+    }
+}
+
+test "acme: con broken/Jenkinsfile en el alcance, renombrar log se niega y dice por qué" {
+    provide { Native, std.sys.Host } {
+        let folder: str = acme_folder()
+        let parser = Parser.new()?
+        defer parser.close()
+        let server = Server.new()
+        let _ = server.handle(parser, acme_start(folder))
+        let reply = acme_ask(mut server, parser, folder, "Jenkinsfile", "log.info \"Listo", "log", "textDocument/rename", ",\"newName\":\"logger\"")?
+        assert reply.contains("broken/Jenkinsfile tiene errores de sintaxis")
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "groovein-tools",
+      "dependencies": {
+        "tree-sitter-cli": "^0.27.3",
+      },
+    },
+  },
+  "packages": {
+    "tree-sitter-cli": ["tree-sitter-cli@0.27.3", "", { "hasInstallScript": true, "bin": { "tree-sitter": "cli.js" } }, "sha512-y3DOGnPU0zSEEyKRAr5gdJdmKxZ29l5tGjg0egOEt+Whcdsqdm2bEpDpEe3IEZspCXIYipu09dDpO+jMRH5RzQ=="],
+  }
+}

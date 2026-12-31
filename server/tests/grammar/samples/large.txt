@@ -1,0 +1,169 @@
+=== R01 realistic Jenkinsfile
+#!/usr/bin/env groovy
+@Library('acme-shared@v3') _
+
+import org.acme.ci.Notifier
+
+def notifier = new Notifier(this)
+def imageTag = ''
+
+pipeline {
+    agent { label 'docker' }
+
+    options {
+        timestamps()
+        timeout(time: 45, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '5'))
+    }
+
+    parameters {
+        choice(name: 'TARGET', choices: ['dev', 'staging', 'prod'], description: 'Where to deploy')
+        booleanParam(name: 'SKIP_TESTS', defaultValue: false, description: 'Skip the test stage')
+    }
+
+    environment {
+        REGISTRY = 'registry.acme.local'
+        SONAR = credentials('sonar-token')
+    }
+
+    stages {
+        stage('Prepare') {
+            steps {
+                checkout scm
+                script {
+                    imageTag = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${imageTag}"
+                }
+            }
+        }
+        stage('Test') {
+            when { not { expression { params.SKIP_TESTS } } }
+            parallel {
+                stage('Unit') {
+                    steps { sh './gradlew test' }
+                    post { always { junit 'build/test-results/**/*.xml' } }
+                }
+                stage('Lint') {
+                    steps { sh './gradlew check' }
+                }
+            }
+        }
+        stage('Publish') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'registry', usernameVariable: 'USR', passwordVariable: 'PSW')]) {
+                    sh """
+                        echo "\$PSW" | docker login ${REGISTRY} -u "\$USR" --password-stdin
+                        docker build -t ${REGISTRY}/app:${imageTag} .
+                        docker push ${REGISTRY}/app:${imageTag}
+                    """
+                }
+            }
+        }
+        stage('Deploy') {
+            when {
+                branch 'main'
+                beforeAgent true
+            }
+            steps {
+                deployApp(name: 'app', tag: imageTag, target: params.TARGET)
+            }
+        }
+    }
+
+    post {
+        success { script { notifier.success() } }
+        failure {
+            script {
+                notifier.failure("Build ${env.BUILD_URL} failed")
+            }
+        }
+        always { cleanWs() }
+    }
+}
+=== R02 realistic vars/deployApp.groovy
+import groovy.transform.Field
+import org.acme.ci.Kube
+
+@Field static final Map DEFAULTS = [replicas: 2, timeout: '5m']
+
+/**
+ * Deploys an application.
+ *
+ * @param args name, tag and target
+ * @return nothing
+ */
+def call(Map args = [:]) {
+    def cfg = DEFAULTS + args
+    if (!cfg.name) {
+        error 'deployApp: name is required'
+    }
+    def kube = new Kube(this, cfg.target ?: 'dev')
+    retry(3) {
+        kube.apply(cfg.name, cfg.tag)
+    }
+    def pods = kube.pods(cfg.name).findAll { it.ready }.collect { it.name }
+    echo "ready: ${pods.join(', ')}"
+    return pods
+}
+
+String describe(String name, int width = 80) {
+    def out = sh(
+        script: "kubectl describe deploy/${name}",
+        returnStdout: true
+    ).trim()
+    return out.readLines().collect { it.take(width) }.join('\n')
+}
+
+@NonCPS
+private List<String> parse(String text) {
+    def m = text =~ /(\w+)\s+(\d+)/
+    m.collect { it[1] }
+}
+=== R03 realistic src/org/acme/ci/Kube.groovy
+package org.acme.ci
+
+import com.cloudbees.groovy.cps.NonCPS
+import groovy.json.JsonSlurperClassic
+
+/**
+ * Thin wrapper over kubectl.
+ */
+class Kube implements Serializable {
+    private static final long serialVersionUID = 1L
+    private final Script steps
+    String namespace
+
+    Kube(Script steps, String namespace = 'default') {
+        this.steps = steps
+        this.namespace = namespace
+    }
+
+    void apply(String name, String tag) {
+        steps.sh "kubectl -n ${namespace} set image deploy/${name} app=${tag}"
+    }
+
+    List<Map> pods(String name) {
+        def json = steps.sh(script: "kubectl -n ${namespace} get pods -l app=${name} -o json", returnStdout: true)
+        return parsePods(json)
+    }
+
+    @NonCPS
+    private static List<Map> parsePods(String json) {
+        def data = new JsonSlurperClassic().parseText(json)
+        return data.items.collect { [name: it.metadata.name, ready: it.status?.phase == 'Running'] }
+    }
+
+    boolean waitReady(String name, int seconds = 60) {
+        try {
+            steps.timeout(time: seconds, unit: 'SECONDS') {
+                steps.waitUntil { pods(name).every { it.ready } }
+            }
+            return true
+        } catch (InterruptedException e) {
+            throw e
+        } catch (Exception e) {
+            steps.echo "not ready: ${e.message}"
+            return false
+        }
+    }
+}

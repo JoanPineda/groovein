@@ -1,0 +1,93 @@
+/// Las respuestas de referencias y de renombrar.
+namespace groovein
+
+@derive(std.Json)
+pub struct TextEdit {
+    pub range: Range,
+    @std.Json(rename: "newText") pub new_text: str,
+}
+
+@derive(std.Json)
+pub struct VersionedEdit {
+    pub uri: str,
+    pub version: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct DocumentEdit {
+    @std.Json(rename: "textDocument") pub text_document: VersionedEdit,
+    pub edits: Vec<TextEdit>,
+}
+
+@derive(std.Json)
+pub struct RenameFile {
+    pub kind: str,
+    @std.Json(rename: "oldUri") pub old_uri: str,
+    @std.Json(rename: "newUri") pub new_uri: str,
+}
+
+@derive(std.Json)
+pub struct PlainEdit {
+    pub changes: Map<str, Vec<TextEdit>>,
+}
+
+@derive(std.Json)
+pub struct Placeholder {
+    pub range: Range,
+    pub placeholder: str,
+}
+
+/// Dónde está cada aparición, sin la declaración si no se pidió.
+pub fn hit_locations(files: Vec<ScopeFile>, hits: Vec<Hit>, declarations: Vec<Symbol>, with_declaration: bool) -> Vec<Location> {
+    let found: Vec<Location> = []
+    for hit in hits {
+        let path: str = files[hit.file].path
+        if !with_declaration && is_declaration(declarations, path, hit.lo) { continue }
+        let text: str = files[hit.file].text
+        found.push(Location { uri: uri_of(path), range: LineIndex.build(text).range(text, hit.lo, hit.hi) })
+    }
+    found
+}
+
+priv fn is_declaration(declarations: Vec<Symbol>, path: str, lo: u64) -> bool {
+    for d in declarations {
+        if d.path == path && d.name_lo == lo { return true }
+    }
+    false
+}
+
+/// El `WorkspaceEdit` en JSON. `documents` dice si el editor entiende `documentChanges`, que
+/// hace falta para renombrar el archivo (`moved`).
+pub fn workspace_edit(files: Vec<ScopeFile>, hits: Vec<Hit>, new_name: str, moved: Vec<RenameFile>, documents: bool) -> str {
+    let changes: Vec<DocumentEdit> = []
+    for f in 0u64..files.len() {
+        let edits: Vec<TextEdit> = []
+        let text: str = files[f].text
+        let lines: LineIndex = LineIndex.build(text)
+        for hit in hits {
+            if hit.file == f {
+                edits.push(TextEdit { range: lines.range(text, hit.lo, hit.hi), new_text: new_name.clone() })
+            }
+        }
+        if edits.is_empty() { continue }
+        changes.push(DocumentEdit { text_document: VersionedEdit { uri: uri_of(files[f].path), version: .None }, edits })
+    }
+    if !documents {
+        let plain: Map<str, Vec<TextEdit>> = Map.new<str, Vec<TextEdit>>()
+        while !changes.is_empty() {
+            let change: DocumentEdit = try { changes.pop()? } catch { NotFound { .. } => break }
+            let DocumentEdit { text_document, edits } = move change
+            plain.insert(text_document.uri.clone(), move edits)
+        }
+        return std.json.encode<PlainEdit>(PlainEdit { changes: plain })
+    }
+    let parts: Vec<str> = []
+    for change in changes {
+        parts.push(std.json.encode<DocumentEdit>(change))
+    }
+    // El archivo se renombra después de cambiar su texto.
+    for file in moved {
+        parts.push(std.json.encode<RenameFile>(file))
+    }
+    "{\"documentChanges\":[${std.text.join(parts, ",")}]}"
+}

@@ -1,0 +1,373 @@
+/// Qué declara un archivo de `vars/`: sus funciones, con parámetros, documentación y las claves
+/// que aceptan los que reciben un mapa.
+///
+/// Las funciones salen del árbol de tree-sitter. Donde la gramática no alcanza o el archivo está a
+/// medio escribir, se completan con un recorrido de los tokens, para no perder las demás.
+namespace groovein
+
+pub struct Param {
+    pub name: str,
+    pub type_name: str,
+    pub default_value: str,
+}
+
+/// Una clave que la función lee de un mapa que recibe.
+pub struct Key {
+    pub name: str,
+    pub help: str,
+}
+
+pub struct Function {
+    pub name: str,
+    pub params: Vec<Param>,
+    pub keys: Vec<Key>,
+    /// Byte donde empieza el nombre.
+    pub name_lo: u64,
+    /// La descripción del comentario `/** ... */`, sin las etiquetas.
+    pub doc: str,
+    pub hidden: bool,
+    /// Si las claves se ponen dentro de un bloque (`x { clave = valor }`).
+    pub block_keys: bool,
+}
+
+/// `String a`, `b = 1`.
+pub fn Param.label(p: Param) -> str {
+    let typed: str = if p.type_name.is_empty() { p.name.clone() } else { "${p.type_name} ${p.name}" }
+    if p.default_value.is_empty() { typed } else { "$typed = ${p.default_value}" }
+}
+
+pub fn labels_of(params: Vec<Param>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for p in params {
+        labels.push(p.label())
+    }
+    labels
+}
+
+/// `nombre(String a, int b = 1)`.
+pub fn Function.signature(f: Function) -> str {
+    "${f.name}(${std.text.join(labels_of(f.params), ", ")})"
+}
+
+/// El texto de un archivo con sus tokens.
+pub struct Source {
+    pub text: str,
+    pub lexed: Lexed,
+}
+
+pub fn Source.new(text: str) -> Source {
+    Source { text: text.clone(), lexed: lex(text) }
+}
+
+pub fn Source.count(s: Source) -> u64 {
+    s.lexed.toks.len()
+}
+
+/// El texto del token `k`.
+pub fn Source.word(s: Source, k: u64) -> str {
+    if k >= s.count() { return "" }
+    let tok: Tok = s.lexed.toks[k]
+    s.text[tok.lo..tok.hi].clone()
+}
+
+/// Si el token `k` es el signo o la palabra `what`.
+pub fn Source.is(s: Source, k: u64, what: str) -> bool {
+    if k >= s.count() { return false }
+    let tok: Tok = s.lexed.toks[k]
+    tok.hi - tok.lo == what.len() && s.text[tok.lo..tok.hi] == what
+}
+
+pub fn Source.is_kind(s: Source, k: u64, kind: TokKind) -> bool {
+    k < s.count() && s.lexed.toks[k].kind == kind
+}
+
+/// El índice del token que empieza en el byte `lo`.
+pub fn Source.at(s: Source, lo: u64) -> Option<u64> {
+    let first: u64 = 0
+    let last: u64 = s.count()
+    while first < last {
+        let mid: u64 = first + (last - first) / 2u64
+        let found: u64 = s.lexed.toks[mid].lo
+        if found == lo { return .Some(mid) }
+        if found < lo { first = mid + 1u64 } else { last = mid }
+    }
+    .None
+}
+
+/// El índice de la pareja del paréntesis o llave `k`.
+pub fn Source.pair(s: Source, k: u64) -> Option<u64> {
+    if k >= s.count() { return .None }
+    let other: u64 = s.lexed.pairs[k]
+    if other == std.u64.MAX { .None } else { .Some(other) }
+}
+
+/// Las funciones de un archivo, en orden de aparición.
+pub fn outline(s: Source, tree: Tree) -> Vec<Function> {
+    let names: Vec<u64> = []
+    for node in tree.function_name_nodes() {
+        if node < tree.nodes.len() {
+            if s.at(tree.nodes[node].start_byte.to_u64()) is .Some(k) {
+                if s.is_kind(k, .Word) && !names.contains(k) { names.push(k) }
+            }
+        }
+    }
+    for k in 0u64..s.count() {
+        if looks_like_definition(s, k) && !names.contains(k) { names.push(k) }
+    }
+    names.sort()
+    let functions: Vec<Function> = []
+    for k in names {
+        functions.push(function_at(s, k))
+    }
+    functions
+}
+
+priv fn is_keyword(word: str) -> bool {
+    match word {
+        "if" | "else" | "for" | "while" | "switch" | "catch" | "return" | "new" | "in" | "assert" | "throw" | "do" | "try" | "case" | "synchronized" | "instanceof" => true,
+        _ => false,
+    }
+}
+
+/// `def nombre(...) {` o `Tipo nombre(...) {` al principio de una sentencia.
+priv fn looks_like_definition(s: Source, k: u64) -> bool {
+    if k == 0 || !s.is_kind(k, .Word) || !s.is(k + 1u64, "(") || is_keyword(s.word(k)) { return false }
+    let before: u64 = k - 1u64
+    let typed: bool = s.is_kind(before, .Word) && !is_keyword(s.word(before))
+        || s.is(before, ">") || s.is(before, "]")
+    if !typed { return false }
+    let .Some(close) = s.pair(k + 1u64) else { return false }
+    let next: u64 = close + 1u64
+    while s.is_kind(next, .Newline) || s.is_kind(next, .Comment) {
+        next += 1
+    }
+    s.is(next, "{") || s.is(next, "throws")
+}
+
+/// La función cuyo nombre es el token `k`.
+priv fn function_at(s: Source, k: u64) -> Function {
+    let doc: str = doc_before(s, k)
+    let params: Vec<Param> = []
+    let body_lo: u64 = 0
+    let body_hi: u64 = 0
+    if s.is(k + 1u64, "(") {
+        let close: u64 = match s.pair(k + 1u64) {
+            .Some(c) => c,
+            .None => end_of_line(s, k + 1u64),
+        }
+        params = parameters(s, k + 2u64, close)
+        let next: u64 = close + 1u64
+        while next < s.count() && !s.is(next, "{") && !s.is(next, "}") && next < close + 12u64 {
+            next += 1
+        }
+        if s.is(next, "{") {
+            body_lo = next + 1u64
+            body_hi = match s.pair(next) { .Some(c) => c, .None => s.count() }
+        }
+    }
+    let keys: Vec<Key> = []
+    let block_keys: bool = collect_keys(s, params, body_lo, body_hi, doc, mut keys)
+    Function {
+        name: s.word(k),
+        params,
+        keys,
+        name_lo: s.lexed.toks[k].lo,
+        doc: description(doc),
+        hidden: is_private(s, k),
+        block_keys,
+    }
+}
+
+priv fn end_of_line(s: Source, from: u64) -> u64 {
+    let k: u64 = from
+    while k < s.count() && !s.is_kind(k, .Newline) {
+        k += 1
+    }
+    k
+}
+
+/// Los parámetros entre los tokens `from` y `to`.
+fn parameters(s: Source, from: u64, to: u64) -> Vec<Param> {
+    let params: Vec<Param> = []
+    let start: u64 = from
+    let depth: i64 = 0
+    let angle: i64 = 0
+    let equals: Option<u64> = .None
+    let k: u64 = from
+    while k <= to {
+        if k == to || (depth == 0 && angle == 0 && s.is(k, ",")) {
+            if parameter(s, start, equals, k) is .Some(p) { params.push(p) }
+            start = k + 1u64
+            equals = .None
+        } else if s.is_kind(k, .Open) {
+            depth += 1
+        } else if s.is_kind(k, .Close) {
+            depth -= 1
+        } else if equals.is_none() && s.is(k, "<") {
+            angle += 1
+        } else if equals.is_none() && angle > 0 && s.is(k, ">") {
+            angle -= 1
+        } else if depth == 0 && angle == 0 && equals.is_none() && s.is(k, "=") {
+            equals = .Some(k)
+        }
+        k += 1
+    }
+    params
+}
+
+/// El parámetro escrito en los tokens `[from, to)`, con su `=` en `equals`.
+priv fn parameter(s: Source, from: u64, equals: Option<u64>, to: u64) -> Option<Param> {
+    let limit: u64 = equals ?? to
+    let name_at: Option<u64> = .None
+    let first: Option<u64> = .None
+    for k in from..limit {
+        if k >= s.count() { break }
+        if s.is_kind(k, .Newline) || s.is_kind(k, .Comment) || s.is_kind(k, .Doc) { continue }
+        if first.is_none() { first = .Some(k) }
+        if s.is_kind(k, .Word) { name_at = .Some(k) }
+    }
+    let .Some(name) = name_at else { return .None }
+    let type_name: str = ""
+    if first is .Some(f) {
+        type_name = slice(s, s.lexed.toks[f].lo, s.lexed.toks[name].lo)
+        if type_name.starts_with("final ") { type_name = type_name[6..type_name.len()].trim().clone() }
+        if type_name == "def" || type_name == "final" { type_name = "" }
+    }
+    let default_value: str = ""
+    if equals is .Some(e) {
+        if to > e + 1u64 && to - 1u64 < s.count() {
+            default_value = slice(s, s.lexed.toks[e].hi, s.lexed.toks[to - 1u64].hi)
+        }
+    }
+    .Some(Param { name: s.word(name), type_name, default_value })
+}
+
+priv fn slice(s: Source, lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > s.text.len() { return "" }
+    s.text[lo..hi].trim().clone()
+}
+
+/// El comentario `/** */` que precede a la definición cuyo nombre es el token `k`.
+fn doc_before(s: Source, k: u64) -> str {
+    let j: u64 = k
+    while j > 0 {
+        j -= 1
+        if s.is_kind(j, .Doc) { return s.word(j) }
+        if s.is(j, "{") || s.is(j, "}") || s.is(j, ";") || s.is(j, "=") { break }
+    }
+    ""
+}
+
+priv fn is_private(s: Source, k: u64) -> bool {
+    let j: u64 = k
+    while j > 0 {
+        j -= 1
+        if s.is_kind(j, .Newline) || s.is(j, "}") || s.is(j, "{") { break }
+        if s.is(j, "private") { return true }
+    }
+    false
+}
+
+/// Las líneas de un comentario de documentación, sin los adornos.
+priv fn doc_lines(doc: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in doc.split("\n") {
+        let line: str = raw.trim().clone()
+        if line.starts_with("/**") { line = line[3..line.len()].trim().clone() }
+        if line.ends_with("*/") { line = line[0..line.len() - 2u64].trim().clone() }
+        while line.starts_with("*") {
+            line = line[1..line.len()].trim().clone()
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// El texto del comentario antes de la primera etiqueta `@`.
+fn description(doc: str) -> str {
+    let kept: Vec<str> = []
+    for line in doc_lines(doc) {
+        if line.starts_with("@") { break }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n").trim().clone()
+}
+
+priv fn is_map_method(name: str) -> bool {
+    match name {
+        "get" | "containsKey" | "getOrDefault" | "each" | "eachWithIndex" | "collect" | "size" | "isEmpty" | "keySet" | "values" | "entrySet" | "put" | "putAll" | "remove" | "find" | "findAll" | "inspect" | "toString" | "class" | "clone" | "any" | "every" | "sort" | "plus" | "subMap" | "call" | "delegate" | "resolveStrategy" => true,
+        _ => false,
+    }
+}
+
+/// El contenido de una cadena simple, sin comillas. `.None` si tiene interpolación.
+priv fn literal(s: Source, k: u64) -> Option<str> {
+    if !s.is_kind(k, .Str) { return .None }
+    let word: str = s.word(k)
+    if word.len() < 2u64 || word.contains("$$") { return .None }
+    let quote: u8 = word.byte(0u64)
+    if (quote != '\'' && quote != '"') || word.byte(word.len() - 1u64) != quote { return .None }
+    .Some(word[1..word.len() - 1u64].clone())
+}
+
+priv fn add_key(mut keys: Vec<Key>, name: str, help: str) {
+    if name.is_empty() { return }
+    for i in 0u64..keys.len() {
+        if keys[i].name == name {
+            if keys[i].help.is_empty() { keys[i].help = help.clone() }
+            return
+        }
+    }
+    keys.push(Key { name: name.clone(), help: help.clone() })
+}
+
+/// Junta las claves que se leen de los mapas de la función: `args.clave`, `args['clave']`,
+/// `args.get('clave')` y las etiquetas `@param`. Devuelve `true` si las claves se ponen en un
+/// bloque (el patrón `body.delegate = config`).
+priv fn collect_keys(s: Source, params: Vec<Param>, from: u64, to: u64, doc: str, mut keys: Vec<Key>) -> bool {
+    let maps: Vec<str> = []
+    let positional: Vec<str> = []
+    for p in params {
+        positional.push(p.name.clone())
+        if p.type_name.is_empty() || p.type_name.starts_with("Map") || p.type_name.starts_with("java.util.Map") {
+            maps.push(p.name.clone())
+        }
+    }
+    let block: bool = false
+    for k in from..to {
+        if k + 4u64 < s.count() && s.is(k + 1u64, ".") && s.is(k + 2u64, "delegate") && s.is(k + 3u64, "=") && s.is_kind(k + 4u64, .Word) {
+            maps.push(s.word(k + 4u64))
+            block = true
+        }
+    }
+    for k in from..to {
+        if k >= s.count() { break }
+        if !s.is_kind(k, .Word) || !maps.contains(s.word(k)) { continue }
+        // `otro.args.x` no es el parámetro.
+        if k > 0 && (s.is(k - 1u64, ".") || s.is(k - 1u64, "?.")) { continue }
+        if s.is(k + 1u64, ".") || s.is(k + 1u64, "?.") {
+            let member: str = s.word(k + 2u64)
+            if (member == "get" || member == "containsKey" || member == "getOrDefault") && s.is(k + 3u64, "(") {
+                if literal(s, k + 4u64) is .Some(name) { add_key(mut keys, name, "") }
+            } else if s.is_kind(k + 2u64, .Word) && !s.is(k + 3u64, "(") && !is_map_method(member) {
+                add_key(mut keys, member, "")
+            }
+        } else if s.is(k + 1u64, "[") {
+            if literal(s, k + 2u64) is .Some(name) { add_key(mut keys, name, "") }
+        }
+    }
+    for line in doc_lines(doc) {
+        if !line.starts_with("@param ") { continue }
+        let rest: str = line[7..line.len()].trim().clone()
+        let cut: u64 = try { rest.find(" ")? } catch { NotFound { .. } => rest.len() }
+        let name: str = rest[0..cut].clone()
+        let help: str = rest[cut..rest.len()].trim().clone()
+        let dot: u64 = try { name.find(".")? } catch { NotFound { .. } => name.len() }
+        if dot < name.len() {
+            if maps.contains(name[0..dot].clone()) { add_key(mut keys, name[dot + 1u64..name.len()].clone(), help) }
+        } else if !positional.contains(name) && !maps.is_empty() {
+            add_key(mut keys, name, help)
+        }
+    }
+    block
+}
